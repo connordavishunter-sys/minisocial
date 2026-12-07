@@ -1,0 +1,1300 @@
+// MiniSocial frontend: plain JS, no frameworks, no build step.
+"use strict";
+
+const POLL_MS = 30_000;          // how often to check for new posts / notifications
+const MAX_POST = 2000, MAX_REPLY = 1000, MAX_BIO = 160, MAX_ATTACH = 10;
+
+let me = null;                   // { id, username, bio, avatar } or null
+let view = { name: "all" };
+let nextBefore = null;           // cursor for "load older posts"
+let newestId = 0;                // newest post shown, for the "new posts" banner
+let loadToken = 0;               // ignores stale responses when switching views fast
+
+// ======================================================================
+// Small helpers
+// ======================================================================
+const $ = (sel, root = document) => root.querySelector(sel);
+
+function el(tag, cls, ...children) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  node.append(...children.filter((c) => c !== null && c !== undefined));
+  return node;
+}
+
+async function api(path, options = {}) {
+  const opts = { credentials: "same-origin", ...options };
+  if (opts.json !== undefined) {
+    opts.body = JSON.stringify(opts.json);
+    opts.headers = { "Content-Type": "application/json" };
+    delete opts.json;
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+function timeAgo(seconds) {
+  const diff = Math.floor(Date.now() / 1000) - seconds;
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  if (diff < 604800) return `${Math.floor(diff / 86400)}d`;
+  return new Date(seconds * 1000).toLocaleDateString();
+}
+
+function fmtSize(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+}
+
+const profileLink = (name) => `#/u/${encodeURIComponent(name)}`;
+
+function avatar(name, url, size = 40) {
+  const node = el(url ? "img" : "span", "avatar");
+  node.style.width = node.style.height = `${size}px`;
+  if (url) {
+    node.src = url;
+    node.alt = "";
+  } else {
+    let h = 0;
+    for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+    node.textContent = name[0].toUpperCase();
+    node.style.background = `hsl(${h % 360} 55% 45%)`;
+    node.style.fontSize = `${Math.round(size * 0.45)}px`;
+  }
+  return node;
+}
+
+function avatarLink(name, url, size) {
+  const a = el("a", null, avatar(name, url, size));
+  a.href = profileLink(name);
+  a.title = "@" + name;
+  return a;
+}
+
+function fileIcon(item) {
+  const name = item.name.toLowerCase();
+  if (item.kind === "image") return "🖼️";
+  if (item.kind === "video") return "🎬";
+  if (item.kind === "audio") return "🎵";
+  if (/\.(zip|rar|7z|tar|gz|bz2|xz)$/.test(name)) return "🗜️";
+  if (name.endsWith(".pdf")) return "📕";
+  if (item.mime && item.mime.startsWith("text/plain")) return "📄";
+  return "📦";
+}
+
+// ======================================================================
+// Rich text: a small, safe Markdown subset.
+// Everything is built with DOM nodes, never innerHTML, so posts can't inject HTML.
+// ======================================================================
+const INLINE_RE = new RegExp([
+  /`([^`\n]+)`/.source,                                        // `code`
+  /\*\*(.+?)\*\*/.source,                                      // **bold**
+  /~~(.+?)~~/.source,                                          // ~~strike~~
+  /(?<![\w*])\*(?![\s*])(.+?)(?<![\s*])\*(?!\w)/.source,       // *italic*
+  /(?<!\w)_(?![\s_])(.+?)(?<![\s_])_(?!\w)/.source,            // _italic_
+  /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/.source,             // [text](url)
+  /(https?:\/\/[^\s<>]+[^\s<>.,:;!?'")\]])/.source,           // bare URL
+  /(?<![\w@])@(\w{1,20})/.source,                              // @mention
+  /(?<![\w&#/])#(\w{1,50})/.source,                            // #hashtag
+].join("|"), "g");
+
+function linkEl(url, label) {
+  const a = el("a", null, label);
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer nofollow ugc";
+  return a;
+}
+
+function inline(text) {
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  for (const m of text.matchAll(INLINE_RE)) {
+    if (m.index > last) frag.append(text.slice(last, m.index));
+    const [all, code, bold, strike, ital1, ital2, ltext, lurl, url, mention, tag] = m;
+    if (code !== undefined) frag.append(el("code", null, code));
+    else if (bold !== undefined) frag.append(el("strong", null, inline(bold)));
+    else if (strike !== undefined) frag.append(el("s", null, inline(strike)));
+    else if (ital1 !== undefined || ital2 !== undefined) frag.append(el("em", null, inline(ital1 ?? ital2)));
+    else if (ltext !== undefined) frag.append(linkEl(lurl, ltext));
+    else if (url !== undefined) frag.append(linkEl(url, url));
+    else if (mention !== undefined) {
+      const a = el("a", "mention", "@" + mention);
+      a.href = profileLink(mention);
+      frag.append(a);
+    } else if (tag !== undefined) {
+      const a = el("a", "hashtag", "#" + tag);
+      a.href = `#/tag/${tag.toLowerCase()}`;
+      frag.append(a);
+    }
+    last = m.index + all.length;
+  }
+  if (last < text.length) frag.append(text.slice(last));
+  return frag;
+}
+
+function renderRich(text) {
+  const frag = document.createDocumentFragment();
+  const lines = text.split("\n");
+  let para = [];
+  const flush = () => {
+    if (!para.length) return;
+    const p = el("p");
+    para.forEach((line, j) => { if (j) p.append(el("br")); p.append(inline(line)); });
+    frag.append(p);
+    para = [];
+  };
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i];
+    if (line.startsWith("```")) {                       // code block
+      flush();
+      const code = [];
+      for (i++; i < lines.length && !lines[i].startsWith("```"); i++) code.push(lines[i]);
+      i++;
+      frag.append(el("pre", null, el("code", null, code.join("\n"))));
+    } else if (/^>\s?/.test(line)) {                    // quote
+      flush();
+      const quoted = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) quoted.push(lines[i++].replace(/^>\s?/, ""));
+      frag.append(el("blockquote", null, renderRich(quoted.join("\n"))));
+    } else if (/^[-*]\s+/.test(line)) {                 // bulleted list
+      flush();
+      const ul = el("ul");
+      while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
+        ul.append(el("li", null, inline(lines[i++].replace(/^[-*]\s+/, ""))));
+      }
+      frag.append(ul);
+    } else if (line.trim() === "") {
+      flush();
+      i++;
+    } else {
+      para.push(line);
+      i++;
+    }
+  }
+  flush();
+  return frag;
+}
+
+const stripMarkdown = (s) => s.replace(/[*~`>]/g, "").replace(/\s+/g, " ").trim();
+
+// Toolbar actions: wrap or prefix the selected text with Markdown markers.
+function applyFormat(ta, fmt) {
+  const { selectionStart: s, selectionEnd: e, value: v } = ta;
+  const sel = v.slice(s, e);
+  let before = v.slice(0, s), after = v.slice(e), insert, selStart, selEnd;
+  const wrap = (left, right = left, placeholder = "text") => {
+    const t = sel || placeholder;
+    insert = left + t + right;
+    selStart = s + left.length;
+    selEnd = selStart + t.length;
+  };
+  switch (fmt) {
+    case "bold": wrap("**"); break;
+    case "italic": wrap("*"); break;
+    case "strike": wrap("~~"); break;
+    case "code": sel.includes("\n") ? wrap("```\n", "\n```", "code") : wrap("`", "`", "code"); break;
+    case "link": {
+      const url = prompt("Link address", "https://");
+      if (!url) return;
+      if (!/^https?:\/\/\S+$/i.test(url)) return alert("Links must start with http:// or https://");
+      wrap("[", `](${url})`, "link text");
+      break;
+    }
+    case "quote":
+    case "list": {
+      const prefix = fmt === "quote" ? "> " : "- ";
+      const lineStart = s === 0 ? 0 : v.lastIndexOf("\n", s - 1) + 1;
+      let lineEnd = v.indexOf("\n", e);
+      if (lineEnd === -1) lineEnd = v.length;
+      insert = v.slice(lineStart, lineEnd).split("\n").map((l) => prefix + l).join("\n");
+      before = v.slice(0, lineStart);
+      after = v.slice(lineEnd);
+      selStart = lineStart;
+      selEnd = lineStart + insert.length;
+      break;
+    }
+  }
+  ta.value = before + insert + after;
+  ta.focus();
+  ta.setSelectionRange(selStart, selEnd);
+  ta.dispatchEvent(new Event("input"));
+}
+
+// ======================================================================
+// Media viewer (images, video, audio, text previews) with download button
+// ======================================================================
+const viewerState = { items: [], index: 0 };
+
+function openViewer(items, index) {
+  viewerState.items = items;
+  viewerState.index = index;
+  $("#viewer").hidden = false;
+  document.body.style.overflow = "hidden";
+  renderViewer();
+}
+
+function closeViewer() {
+  $("#viewer").hidden = true;
+  $("#viewer-stage").replaceChildren();     // stops any playing media
+  document.body.style.overflow = "";
+}
+
+function renderViewer() {
+  const { items, index } = viewerState;
+  const it = items[index];
+  const stage = $("#viewer-stage");
+  stage.replaceChildren();
+  $("#viewer-name").textContent = it.name;
+  $("#viewer-meta").textContent = fmtSize(it.size) + (items.length > 1 ? ` · ${index + 1} of ${items.length}` : "");
+  const dl = $("#viewer-download");
+  dl.href = it.download;
+  dl.download = it.name;
+  $("#viewer-prev").hidden = $("#viewer-next").hidden = items.length < 2;
+
+  if (it.kind === "image") {
+    const img = el("img");
+    img.src = it.url;
+    img.alt = it.name;
+    stage.append(img);
+  } else if (it.kind === "video") {
+    const v = el("video");
+    Object.assign(v, { src: it.url, controls: true, autoplay: true, playsInline: true });
+    stage.append(v);
+  } else if (it.kind === "audio") {
+    const a = el("audio");
+    Object.assign(a, { src: it.url, controls: true, autoplay: true });
+    stage.append(el("div", "audio-box", el("div", "big-icon", "🎵"), a));
+  } else if (it.mime && it.mime.startsWith("text/plain")) {
+    const pre = el("pre", null, "Loading…");
+    stage.append(pre);
+    fetch(it.url, { headers: { Range: "bytes=0-204799" } })
+      .then((r) => r.text())
+      .then((t) => {
+        pre.textContent = t + (it.size > 204800 ? "\n\n… preview cut off. Download to see the whole file." : "");
+      })
+      .catch(() => { pre.textContent = "Couldn't load preview."; });
+  } else {
+    stage.append(el("div", "nopreview", el("div", "big-icon", fileIcon(it)),
+      el("p", null, "No preview for this kind of file."),
+      el("p", "muted", "Use the Download button above.")));
+  }
+}
+
+function stepViewer(delta) {
+  const n = viewerState.items.length;
+  if (n < 2) return;
+  viewerState.index = (viewerState.index + delta + n) % n;
+  renderViewer();
+}
+
+$("#viewer-close").onclick = closeViewer;
+$("#viewer-prev").onclick = () => stepViewer(-1);
+$("#viewer-next").onclick = () => stepViewer(1);
+$("#viewer").addEventListener("click", (e) => {
+  if (e.target.id === "viewer" || e.target.id === "viewer-stage") closeViewer();
+});
+
+// ======================================================================
+// Attachments section: media thumbnails in a row, other files as download rows
+// ======================================================================
+function renderAttachments(list, onRemove) {
+  const box = el("div", "attachments");
+  const media = list.filter((a) => ["image", "video", "audio"].includes(a.kind));
+  const files = list.filter((a) => !media.includes(a));
+  const removeBtn = (a) => {
+    const x = el("button", "remove", "✕");
+    x.type = "button";
+    x.title = "Remove";
+    x.onclick = (e) => { e.stopPropagation(); onRemove(a); };
+    return x;
+  };
+
+  if (media.length) {
+    const row = el("div", "media-row");
+    media.forEach((a, i) => {
+      const t = el("div", `thumb thumb-${a.kind}`);
+      t.title = a.name;
+      if (a.kind === "image") {
+        const img = el("img");
+        img.src = a.url;
+        img.alt = a.name;
+        img.loading = "lazy";
+        t.append(img);
+      } else if (a.kind === "video") {
+        const v = el("video");
+        Object.assign(v, { src: a.url + "#t=0.1", preload: "metadata", muted: true, playsInline: true });
+        t.append(v, el("span", "play", "▶"));
+      } else {
+        t.append(el("span", "icon", "🎵"), el("span", "fname", a.name));
+      }
+      t.onclick = () => openViewer(media, i);
+      if (onRemove) t.append(removeBtn(a));
+      row.append(t);
+    });
+    box.append(row);
+  }
+
+  if (files.length) {
+    const fl = el("div", "file-list");
+    for (const a of files) {
+      const dl = el("a", "button secondary small", "⬇ Download");
+      dl.href = a.download;
+      dl.download = a.name;
+      const chip = el("div", "file-chip", el("span", null, fileIcon(a)), el("span", "fname", a.name),
+        el("span", "muted", fmtSize(a.size)), dl);
+      chip.title = a.name;
+      if (onRemove) chip.append(removeBtn(a));
+      fl.append(chip);
+    }
+    box.append(fl);
+  }
+  return box;
+}
+
+// ======================================================================
+// Composer (posts, replies, editing): toolbar + textarea + attachments
+// ======================================================================
+function makeComposer({ placeholder = "", maxLen, submitLabel = "Post", value = "",
+                        attach = true, rows = 3, cancel = null, onSubmit }) {
+  const form = $("#composer-tpl").content.firstElementChild.cloneNode(true);
+  const ta = form.elements.body;
+  ta.placeholder = placeholder;
+  ta.value = value;
+  ta.rows = rows;
+  $("button[type=submit]", form).textContent = submitLabel;
+
+  const counter = $(".counter", form);
+  const updateCount = () => {
+    counter.textContent = `${ta.value.length}/${maxLen}`;
+    counter.classList.toggle("over", ta.value.length > maxLen);
+  };
+  ta.addEventListener("input", updateCount);
+  updateCount();
+
+  form.querySelectorAll("[data-fmt]").forEach((b) => { b.onclick = () => applyFormat(ta, b.dataset.fmt); });
+  ta.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    const k = e.key.toLowerCase();
+    if (k === "b" || k === "i") { e.preventDefault(); applyFormat(ta, k === "b" ? "bold" : "italic"); }
+    if (k === "enter") { e.preventDefault(); form.requestSubmit(); }
+  });
+
+  let files = [];
+  const pending = $(".pending", form);
+  const renderPending = () => {
+    pending.replaceChildren();
+    if (files.length) {
+      pending.append(renderAttachments(files, (a) => { files = files.filter((f) => f !== a); renderPending(); }));
+    }
+  };
+  const attachBtn = $(".attach", form);
+  if (!attach) attachBtn.remove();
+  else attachBtn.onclick = async () => {
+    const picked = await pickFromDrive();
+    for (const p of picked) if (!files.some((f) => f.id === p.id)) files.push(p);
+    if (files.length > MAX_ATTACH) {
+      files = files.slice(0, MAX_ATTACH);
+      alert(`You can attach up to ${MAX_ATTACH} files.`);
+    }
+    renderPending();
+  };
+
+  if (cancel) {
+    const c = $(".cancel", form);
+    c.hidden = false;
+    c.onclick = cancel;
+  }
+
+  const err = $(".error", form);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    err.textContent = "";
+    const btn = $("button[type=submit]", form);
+    btn.disabled = true;
+    try {
+      await onSubmit(ta.value, files.map((f) => f.id));
+      ta.value = "";
+      files = [];
+      renderPending();
+      updateCount();
+    } catch (ex) {
+      err.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  form.focusText = () => ta.focus();
+  return form;
+}
+
+// ======================================================================
+// Drive (used by the Drive page and the attachment picker)
+// ======================================================================
+function uploadFile(file, parent, path, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/drive/upload?${new URLSearchParams({ parent: parent ?? "", path })}`);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      if (xhr.status < 300) resolve(data.item);
+      else reject(new Error(data.error || `Upload failed (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error("Upload failed (connection lost)"));
+    xhr.send(file);
+  });
+}
+
+function createDrive(root, { mode, onNavigate = null, onSelectionChange = null }) {
+  root.replaceChildren($("#drive-tpl").content.cloneNode(true));
+  const st = { folder: null, path: [], items: [], used: 0, quota: 1, maxFile: 0, selected: new Map() };
+  const list = $(".drive-list", root), crumbs = $(".crumbs", root), uploads = $(".uploads", root);
+
+  let loading = Promise.resolve();   // uploads wait for the listing (and limits) to arrive
+  function open(folder = null) {
+    loading = load(folder);
+    return loading;
+  }
+
+  async function load(folder) {
+    try {
+      const d = await api(`/api/drive?folder=${folder ?? ""}`);
+      Object.assign(st, { folder: d.folder, path: d.path, items: d.items, used: d.used,
+                          quota: d.quota, maxFile: d.max_file });
+    } catch (err) {
+      if (folder !== null) return load(null);   // folder was deleted: go to the top
+      list.replaceChildren(el("p", "error drive-empty", err.message));
+      return;
+    }
+    render();
+  }
+  const refresh = () => open(st.folder);
+  const go = (id) => (onNavigate ? onNavigate(id) : open(id));
+
+  function render() {
+    $(".usage-bar span", root).style.width = `${Math.min(100, (st.used / st.quota) * 100)}%`;
+    $(".usage-text", root).textContent = `${fmtSize(st.used)} of ${fmtSize(st.quota)} used`;
+
+    const crumb = (label, id) => {
+      const b = el("button", "link", label);
+      b.type = "button";
+      b.onclick = () => go(id);
+      return b;
+    };
+    crumbs.replaceChildren(crumb("My Drive", null));
+    for (const p of st.path) crumbs.append(el("span", "sep", "›"), crumb(p.name, p.id));
+
+    list.replaceChildren();
+    if (!st.items.length) {
+      list.append(el("p", "muted drive-empty", "This folder is empty. Upload files or create something."));
+      return;
+    }
+    const files = st.items.filter((i) => !i.is_folder);
+    for (const item of st.items) list.append(renderRow(item, files));
+  }
+
+  function renderRow(item, files) {
+    const row = el("div", "drive-row");
+    if (mode === "pick") {
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.tabIndex = -1;
+      cb.style.pointerEvents = "none";
+      cb.style.visibility = item.is_folder ? "hidden" : "";
+      cb.checked = st.selected.has(item.id);
+      row.classList.toggle("selected", cb.checked);
+      row.append(cb);
+    }
+    const ico = el("span", "ico");
+    if (item.is_folder) ico.textContent = "📁";
+    else if (item.kind === "image") {
+      const img = el("img");
+      img.src = item.url;
+      img.alt = "";
+      img.loading = "lazy";
+      ico.append(img);
+    } else ico.textContent = fileIcon(item);
+    row.append(ico, el("span", "name", item.name),
+      el("span", "muted size", item.is_folder ? "" : fmtSize(item.size)),
+      el("span", "muted date", new Date(item.updated_at * 1000).toLocaleDateString()));
+    if (mode === "manage") row.append(rowActions(item));
+    row.title = item.name;
+
+    row.onclick = () => {
+      if (item.is_folder) return go(item.id);
+      if (mode === "pick") {
+        if (st.selected.has(item.id)) st.selected.delete(item.id);
+        else st.selected.set(item.id, item);
+        row.classList.toggle("selected", st.selected.has(item.id));
+        $("input", row).checked = st.selected.has(item.id);
+        onSelectionChange?.(st.selected);
+        return;
+      }
+      openViewer(files, files.indexOf(item));
+    };
+    return row;
+  }
+
+  function rowActions(item) {
+    const box = el("span", "row-actions");
+    const action = (label, title, fn) => {
+      const b = el("button", null, label);
+      b.type = "button";
+      b.title = title;
+      b.onclick = (e) => { e.stopPropagation(); fn(); };
+      box.append(b);
+    };
+    const dl = el("a", null, "⬇");
+    dl.href = item.download;
+    dl.download = item.is_folder ? item.name + ".zip" : item.name;
+    dl.title = item.is_folder ? "Download as .zip" : "Download";
+    dl.onclick = (e) => e.stopPropagation();
+    box.append(dl);
+    if (item.editable) action("📝", "Edit text", () => openTextEditor({ item, onSaved: refresh }));
+    action("✏️", "Rename", async () => {
+      const name = prompt("New name", item.name);
+      if (!name || name === item.name) return;
+      try {
+        await api(`/api/drive/items/${item.id}`, { method: "PATCH", json: { name } });
+        refresh();
+      } catch (err) { alert(err.message); }
+    });
+    action("🗑️", "Delete", async () => {
+      const what = item.is_folder ? `the folder "${item.name}" and everything in it` : `"${item.name}"`;
+      if (!confirm(`Delete ${what}?\n\nPosts that already use these files keep their copies.`)) return;
+      try {
+        await api(`/api/drive/items/${item.id}`, { method: "DELETE" });
+        refresh();
+      } catch (err) { alert(err.message); }
+    });
+    return box;
+  }
+
+  // ---- toolbar ----
+  $("[data-act=folder]", root).onclick = async () => {
+    const name = prompt("Folder name");
+    if (!name) return;
+    try {
+      await api("/api/drive/folders", { method: "POST", json: { parent: st.folder, name } });
+      refresh();
+    } catch (err) { alert(err.message); }
+  };
+  $("[data-act=file]", root).onclick = () => openTextEditor({
+    parent: st.folder,
+    onSaved: async (item) => {
+      await refresh();
+      if (mode === "pick") select(item);
+    },
+  });
+  root.querySelectorAll("[data-upload]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const files = [...input.files];
+      input.value = "";
+      handleUpload(files, input.dataset.upload === "folder");
+    });
+  });
+
+  function select(item) {
+    st.selected.set(item.id, item);
+    onSelectionChange?.(st.selected);
+    render();
+  }
+
+  async function handleUpload(files, isFolder) {
+    if (!files.length) return;
+    await loading;
+    const target = st.folder;
+    const jobs = [];
+    if (isFolder) {
+      // Make each top-level folder first (renamed if the name is taken), then
+      // upload every file with its path inside it; subfolders are created as needed.
+      const tops = new Map();
+      for (const f of files) {
+        const [top, ...rest] = f.webkitRelativePath.split("/");
+        if (!tops.has(top)) tops.set(top, []);
+        tops.get(top).push({ file: f, path: rest.join("/") });
+      }
+      for (const [top, entries] of tops) {
+        try {
+          const { item } = await api("/api/drive/folders", { method: "POST", json: { parent: target, name: top } });
+          for (const e of entries) jobs.push({ file: e.file, parent: item.id, label: `${item.name}/${e.path}`, path: e.path });
+        } catch (err) { return alert(err.message); }
+      }
+    } else {
+      for (const f of files) jobs.push({ file: f, parent: target, label: f.name, path: f.name });
+    }
+
+    let space = st.quota - st.used;
+    const uploaded = [];
+    for (const job of jobs) {
+      const prog = el("progress");
+      prog.max = 1;
+      prog.value = 0;
+      const status = el("span", "muted", fmtSize(job.file.size));
+      const line = el("div", "upload-row", el("span", "name", job.label), prog, status);
+      uploads.append(line);
+      const fail = (msg) => { prog.remove(); status.textContent = msg; status.className = "error"; };
+      if (job.file.size > st.maxFile) { fail(`Too large (max ${fmtSize(st.maxFile)})`); continue; }
+      if (job.file.size > space) { fail("Not enough Drive space"); continue; }
+      try {
+        uploaded.push(await uploadFile(job.file, job.parent, job.path, (p) => { prog.value = p; }));
+        space -= job.file.size;
+        line.remove();
+      } catch (err) { fail(err.message); }
+    }
+    await refresh();
+    if (mode === "pick" && !isFolder) uploaded.forEach(select);
+    if (uploads.children.length) setTimeout(() => uploads.replaceChildren(), 10000);
+  }
+
+  return {
+    open,
+    refresh,
+    get folder() { return st.folder; },
+    selected: () => [...st.selected.values()],
+    clearSelection: () => { st.selected.clear(); onSelectionChange?.(st.selected); },
+  };
+}
+
+// ---- the Drive page ----
+let driveMain = null;
+function driveRouteFor(id) { return id ? `#/drive/${id}` : "#/drive"; }
+
+// ---- the attachment picker ----
+let pickerDrive = null;
+let pickerResolve = null;
+
+function updatePickerCount(selected) {
+  const n = selected.size;
+  $("#picker-count").textContent = n ? `${n} file${n === 1 ? "" : "s"} selected` : "Nothing selected";
+  $("#picker-done").disabled = n === 0;
+  $("#picker-done").textContent = n ? `Attach ${n}` : "Attach";
+}
+
+function pickFromDrive() {
+  return new Promise((resolve) => {
+    if (!pickerDrive) {
+      pickerDrive = createDrive($("#picker-drive"), { mode: "pick", onSelectionChange: updatePickerCount });
+    }
+    pickerDrive.clearSelection();
+    pickerResolve = resolve;
+    $("#picker").hidden = false;
+    pickerDrive.open(pickerDrive.folder);
+  });
+}
+
+function closePicker(result) {
+  $("#picker").hidden = true;
+  pickerResolve?.(result);
+  pickerResolve = null;
+}
+
+$("#picker-done").onclick = () => closePicker(pickerDrive.selected());
+$("#picker-close").onclick = () => closePicker([]);
+$("#picker").addEventListener("click", (e) => { if (e.target.id === "picker") closePicker([]); });
+
+// ---- text file editor ----
+let textCtx = null;
+
+function openTextEditor({ item = null, parent = null, onSaved }) {
+  const form = $("#text-form");
+  textCtx = { item, parent, onSaved };
+  $("#text-title").textContent = item ? `Edit ${item.name}` : "New text file";
+  form.elements.name.value = item ? item.name : "";
+  form.elements.name.hidden = !!item;
+  form.elements.name.required = !item;
+  form.elements.content.value = "";
+  $("#text-error").textContent = "";
+  $("#text-editor").hidden = false;
+  if (item) {
+    form.elements.content.value = "Loading…";
+    fetch(item.url).then((r) => r.text()).then((t) => {
+      form.elements.content.value = t;
+      form.elements.content.focus();
+    });
+  } else {
+    form.elements.name.focus();
+  }
+}
+
+const closeTextEditor = () => { $("#text-editor").hidden = true; textCtx = null; };
+$("#text-close").onclick = closeTextEditor;
+$("#text-editor").addEventListener("click", (e) => { if (e.target.id === "text-editor") closeTextEditor(); });
+$("#text-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const { item, parent, onSaved } = textCtx;
+  const content = form.elements.content.value;
+  try {
+    const r = item
+      ? await api(`/api/drive/items/${item.id}/content`, { method: "PUT", json: { content } })
+      : await api("/api/drive/files", { method: "POST", json: { parent, name: form.elements.name.value, content } });
+    closeTextEditor();
+    onSaved?.(r.item);
+  } catch (err) {
+    $("#text-error").textContent = err.message;
+  }
+});
+
+// Escape closes whatever is on top; arrows move through the viewer.
+document.addEventListener("keydown", (e) => {
+  if (!$("#viewer").hidden) {
+    if (e.key === "Escape") closeViewer();
+    else if (e.key === "ArrowLeft") stepViewer(-1);
+    else if (e.key === "ArrowRight") stepViewer(1);
+  } else if (e.key === "Escape") {
+    if (!$("#text-editor").hidden) closeTextEditor();
+    else if (!$("#picker").hidden) closePicker([]);
+  }
+});
+
+// ======================================================================
+// Posts and replies
+// ======================================================================
+function removeAttachmentFrom(owner, redraw) {
+  return async (a) => {
+    if (!confirm(`Remove "${a.name}"?`)) return;
+    try {
+      await api(`/api/attachments/${a.id}`, { method: "DELETE" });
+      owner.attachments = owner.attachments.filter((x) => x !== a);
+      redraw();
+    } catch (err) { alert(err.message); }
+  };
+}
+
+function renderReply(r, onDeleted) {
+  const main = el("div", "reply-main");
+  const who = el("a", "author", "@" + r.author);
+  who.href = profileLink(r.author);
+  main.append(el("div", "meta", who, " ", el("span", "muted", timeAgo(r.created_at))));
+  if (r.body) main.append(el("div", "rich", renderRich(r.body)));
+  const slot = el("div");
+  const drawAtt = () => {
+    slot.replaceChildren();
+    if (r.attachments.length) slot.append(renderAttachments(r.attachments, r.mine ? removeAttachmentFrom(r, drawAtt) : null));
+  };
+  drawAtt();
+  main.append(slot);
+  const li = el("li", null, avatarLink(r.author, r.avatar, 30), main);
+  if (r.mine) {
+    const del = el("button", "link danger", "Delete");
+    del.onclick = async () => {
+      if (!confirm("Delete this reply?")) return;
+      try {
+        await api(`/api/replies/${r.id}`, { method: "DELETE" });
+        li.remove();
+        onDeleted();
+      } catch (err) { alert(err.message); }
+    };
+    main.append(el("div", "actions", del));
+  }
+  return li;
+}
+
+function renderPost(post, { openReplies = false } = {}) {
+  const node = $("#post-tpl").content.firstElementChild.cloneNode(true);
+  $(".avatar-col", node).append(avatarLink(post.author, post.avatar, 42));
+  const author = $(".author", node);
+  author.textContent = "@" + post.author;
+  author.href = profileLink(post.author);
+  const time = $(".time", node);
+  time.textContent = timeAgo(post.created_at);
+  time.title = new Date(post.created_at * 1000).toLocaleString();
+  time.href = `#/p/${post.id}`;
+
+  const bodyEl = $(".body", node);
+  const editedEl = $(".edited", node);
+  const showBody = () => {
+    bodyEl.replaceChildren(renderRich(post.body));
+    editedEl.hidden = !post.edited_at;
+    if (post.edited_at) editedEl.title = "Edited " + new Date(post.edited_at * 1000).toLocaleString();
+  };
+  showBody();
+
+  // Attachments
+  const attSlot = $(".attach-slot", node);
+  const drawAtt = () => {
+    attSlot.replaceChildren();
+    if (post.attachments.length) {
+      attSlot.append(renderAttachments(post.attachments, post.mine ? removeAttachmentFrom(post, drawAtt) : null));
+    }
+  };
+  drawAtt();
+
+  // Likes
+  const likeBtn = $(".like", node);
+  const setLike = (liked, count) => {
+    likeBtn.classList.toggle("liked", liked);
+    likeBtn.firstChild.textContent = liked ? "♥ " : "♡ ";
+    $(".like-count", node).textContent = count;
+  };
+  setLike(post.liked, post.like_count);
+  likeBtn.onclick = async () => {
+    if (!me) return alert("Log in to like posts");
+    try {
+      const r = await api(`/api/posts/${post.id}/like`, { method: "POST" });
+      setLike(r.liked, r.like_count);
+    } catch (err) { alert(err.message); }
+  };
+
+  // Edit
+  const editSlot = $(".edit-slot", node);
+  const editBtn = $(".edit", node);
+  editBtn.hidden = !post.mine;
+  editBtn.onclick = () => {
+    if (editSlot.firstChild) return;
+    const close = () => { editSlot.replaceChildren(); bodyEl.hidden = false; };
+    const form = makeComposer({
+      value: post.body, maxLen: MAX_POST, submitLabel: "Save", attach: false, cancel: close,
+      onSubmit: async (body) => {
+        const r = await api(`/api/posts/${post.id}`, { method: "PATCH", json: { body } });
+        Object.assign(post, { body: r.post.body, edited_at: r.post.edited_at });
+        showBody();
+        close();
+      },
+    });
+    bodyEl.hidden = true;
+    editSlot.append(form);
+    form.focusText();
+  };
+
+  // Delete
+  const delBtn = $(".delete", node);
+  delBtn.hidden = !post.mine;
+  delBtn.onclick = async () => {
+    if (!confirm("Delete this post?")) return;
+    try {
+      await api(`/api/posts/${post.id}`, { method: "DELETE" });
+      if (view.name === "post") { location.hash = "#/"; return; }
+      node.remove();
+      if (!$("#feed").children.length) showEmpty();
+      bumpStat("#stat-posts", -1);
+    } catch (err) { alert(err.message); }
+  };
+
+  // Replies
+  const repliesBox = $(".replies", node);
+  const list = $(".reply-list", node);
+  const replyCount = $(".reply-count", node);
+  let count = post.reply_count;
+  replyCount.textContent = count;
+  const bump = (n) => { count += n; replyCount.textContent = count; };
+
+  const toggle = async () => {
+    repliesBox.hidden = !repliesBox.hidden;
+    if (repliesBox.hidden) return;
+    const slot = $(".reply-slot", node);
+    if (me && !slot.firstChild) {
+      slot.append(makeComposer({
+        placeholder: "Write a reply…", maxLen: MAX_REPLY, submitLabel: "Reply", rows: 2,
+        onSubmit: async (body, attachments) => {
+          const { reply } = await api(`/api/posts/${post.id}/replies`, { method: "POST", json: { body, attachments } });
+          list.append(renderReply(reply, () => bump(-1)));
+          bump(1);
+        },
+      }));
+    }
+    try {
+      const { replies } = await api(`/api/posts/${post.id}/replies`);
+      list.replaceChildren(...replies.map((r) => renderReply(r, () => bump(-1))));
+      count = replies.length;
+      replyCount.textContent = count;
+    } catch (err) { alert(err.message); }
+  };
+  $(".toggle-replies", node).onclick = toggle;
+  if (openReplies) toggle();
+
+  return node;
+}
+
+function bumpStat(sel, n) {
+  if (view.name !== "user") return;
+  const s = $(sel);
+  s.textContent = Math.max(0, Number(s.textContent) + n);
+}
+
+// ======================================================================
+// Feeds
+// ======================================================================
+function feedQuery() {
+  if (view.name === "user") return `user=${encodeURIComponent(view.user)}`;
+  if (view.name === "tag") return `tag=${encodeURIComponent(view.tag)}`;
+  if (view.name === "following") return "feed=following";
+  return "";
+}
+
+function showEmpty() {
+  const empty = $("#empty");
+  empty.textContent = {
+    following: "Nothing here yet. Follow people to see their posts.",
+    user: "No posts yet.",
+    tag: "No posts with this hashtag yet.",
+  }[view.name] || "No posts yet. Be the first!";
+  empty.hidden = false;
+}
+
+async function loadFeed(append = false) {
+  const token = ++loadToken;
+  const feed = $("#feed");
+  if (view.name === "post") {
+    try {
+      const { post } = await api(`/api/posts/${view.id}`);
+      if (token !== loadToken) return;
+      feed.replaceChildren(renderPost(post, { openReplies: true }));
+      $("#empty").hidden = true;
+    } catch (err) {
+      if (token !== loadToken) return;
+      feed.replaceChildren();
+      $("#empty").textContent = err.message;
+      $("#empty").hidden = false;
+    }
+    $("#more").hidden = true;
+    $("#new-banner").hidden = true;
+    return;
+  }
+  const params = new URLSearchParams(feedQuery());
+  if (append && nextBefore) params.set("before", nextBefore);
+  try {
+    const { posts, next_before } = await api(`/api/posts?${params}`);
+    if (token !== loadToken) return;   // user switched view meanwhile
+    if (!append) {
+      feed.replaceChildren();
+      newestId = posts.length ? posts[0].id : 0;
+      $("#new-banner").hidden = true;
+    }
+    feed.append(...posts.map((p) => renderPost(p)));   // server sends newest -> oldest
+    nextBefore = next_before;
+    $("#more").hidden = !next_before;
+    if (feed.children.length) $("#empty").hidden = true; else showEmpty();
+  } catch (err) {
+    if (token !== loadToken) return;
+    feed.replaceChildren();
+    $("#more").hidden = true;
+    $("#empty").textContent = err.message;
+    $("#empty").hidden = false;
+  }
+}
+
+$("#more").onclick = () => loadFeed(true);
+$("#refresh").onclick = () => loadFeed();
+
+const mainComposer = makeComposer({
+  placeholder: "What's happening? Use @name to mention and #tags", maxLen: MAX_POST,
+  onSubmit: async (body, attachments) => {
+    const { post } = await api("/api/posts", { method: "POST", json: { body, attachments } });
+    $("#feed").prepend(renderPost(post));      // newest goes on top
+    newestId = Math.max(newestId, post.id);
+    $("#empty").hidden = true;
+    bumpStat("#stat-posts", 1);
+  },
+});
+$("#composer").append(mainComposer);
+
+// ---- "new posts" banner & notification badge (polling) ----
+async function checkForNew() {
+  if (document.hidden || $("#feed-view").hidden || view.name === "post") return;
+  const params = new URLSearchParams(feedQuery());
+  params.set("after", newestId);
+  const token = loadToken;
+  try {
+    const { count } = await api(`/api/posts/new-count?${params}`);
+    if (token !== loadToken) return;
+    const banner = $("#new-banner");
+    banner.hidden = count === 0;
+    banner.textContent = `↑ Show ${count} new post${count === 1 ? "" : "s"}`;
+  } catch { /* offline or server restarting: try again next time */ }
+}
+
+function setBadge(n) {
+  const b = $("#notif-badge");
+  if (!b) return;
+  b.hidden = n === 0;
+  b.textContent = n > 99 ? "99+" : n;
+}
+
+async function checkNotifications() {
+  if (!me || document.hidden) return;
+  try {
+    const { count } = await api("/api/notifications/unread");
+    setBadge(count);
+  } catch { /* try again later */ }
+}
+
+$("#new-banner").onclick = () => { window.scrollTo(0, 0); loadFeed(); };
+setInterval(() => { checkForNew(); checkNotifications(); }, POLL_MS);
+document.addEventListener("visibilitychange", () => { checkForNew(); checkNotifications(); });
+
+// ======================================================================
+// Profile, notifications, settings
+// ======================================================================
+async function loadProfile(username) {
+  try {
+    const { user } = await api(`/api/users/${encodeURIComponent(username)}`);
+    $("#profile-avatar").replaceChildren(avatar(user.username, user.avatar, 64));
+    $("#profile-name").textContent = "@" + user.username;
+    $("#profile-joined").textContent = "Joined " + new Date(user.joined * 1000)
+      .toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+    $("#profile-bio").replaceChildren(inline(user.bio));
+    $("#stat-posts").textContent = user.post_count;
+    $("#stat-followers").textContent = user.follower_count;
+    $("#stat-following").textContent = user.following_count;
+
+    const btn = $("#follow-btn");
+    btn.hidden = !me || user.is_me;
+    const setFollow = (on) => {
+      btn.textContent = on ? "Following" : "Follow";
+      btn.classList.toggle("following", on);
+    };
+    setFollow(user.followed_by_me);
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        const r = await api(`/api/users/${encodeURIComponent(user.username)}/follow`, { method: "POST" });
+        setFollow(r.followed_by_me);
+        $("#stat-followers").textContent = r.follower_count;
+      } catch (err) { alert(err.message); }
+      btn.disabled = false;
+    };
+  } catch {
+    $("#profile-avatar").replaceChildren();
+    $("#profile-name").textContent = "User not found";
+    $("#profile-joined").textContent = "";
+    $("#profile-bio").replaceChildren();
+    $("#follow-btn").hidden = true;
+  }
+}
+
+const VERBS = {
+  like: "liked your post",
+  reply: "replied to your post",
+  mention: "mentioned you",
+  follow: "started following you",
+};
+
+async function loadNotifications() {
+  const box = $("#notif-list");
+  box.replaceChildren(el("p", "muted center", "Loading…"));
+  try {
+    const { notifications } = await api("/api/notifications");
+    box.replaceChildren();
+    if (!notifications.length) box.append(el("p", "muted center", "No notifications yet."));
+    for (const n of notifications) {
+      const line = el("div", null, el("strong", null, "@" + n.actor), ` ${VERBS[n.type] || n.type} `,
+        el("span", "muted", timeAgo(n.created_at)));
+      const main = el("div", "grow", line);
+      if (n.snippet) main.append(el("div", "snippet", stripMarkdown(n.snippet)));
+      const card = el("div", "card notif" + (n.read ? "" : " unread"), avatar(n.actor, n.avatar, 36), main);
+      card.onclick = () => {
+        location.hash = n.type === "follow" || !n.post_id ? profileLink(n.actor) : `#/p/${n.post_id}`;
+      };
+      box.append(card);
+    }
+    if (notifications.some((n) => !n.read)) {
+      await api("/api/notifications/read", { method: "POST" });
+      setBadge(0);
+    }
+  } catch (err) {
+    box.replaceChildren(el("p", "error", err.message));
+  }
+}
+
+function setMsg(id, text, ok) {
+  const m = $(id);
+  m.textContent = text;
+  m.className = "msg " + (ok ? "ok" : "bad");
+}
+
+function loadSettings() {
+  $("#settings-avatar").replaceChildren(avatar(me.username, me.avatar, 64));
+  $("#avatar-remove").hidden = !me.avatar;
+  $("#avatar-error").textContent = "";
+  $("#bio-input").value = me.bio;
+  $("#bio-counter").textContent = `${me.bio.length}/${MAX_BIO}`;
+  for (const id of ["#bio-msg", "#password-msg", "#delete-msg"]) $(id).textContent = "";
+}
+
+$("#avatar-input").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  $("#avatar-error").textContent = "";
+  if (file.size > 5 * 1024 * 1024) return ($("#avatar-error").textContent = "Pictures can be at most 5 MB");
+  try {
+    const r = await api("/api/me/avatar", { method: "POST", body: file });
+    me.avatar = r.avatar;
+    loadSettings();
+    renderUserbar();
+  } catch (err) { $("#avatar-error").textContent = err.message; }
+});
+
+$("#avatar-remove").onclick = async () => {
+  try {
+    await api("/api/me/avatar", { method: "DELETE" });
+    me.avatar = null;
+    loadSettings();
+    renderUserbar();
+  } catch (err) { $("#avatar-error").textContent = err.message; }
+};
+
+$("#bio-input").addEventListener("input", (e) => {
+  $("#bio-counter").textContent = `${e.target.value.length}/${MAX_BIO}`;
+});
+
+$("#bio-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const r = await api("/api/me", { method: "PATCH", json: { bio: $("#bio-input").value } });
+    me.bio = r.user.bio;
+    setMsg("#bio-msg", "Saved", true);
+  } catch (err) { setMsg("#bio-msg", err.message, false); }
+});
+
+$("#password-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target.elements;
+  if (f.new.value !== f.confirm.value) return setMsg("#password-msg", "The new passwords don't match", false);
+  try {
+    await api("/api/me/password", { method: "POST", json: { current: f.current.value, new: f.new.value } });
+    e.target.reset();
+    setMsg("#password-msg", "Password changed. Other devices were logged out.", true);
+  } catch (err) { setMsg("#password-msg", err.message, false); }
+});
+
+$("#delete-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!confirm("Really delete your account and everything in it? This can't be undone.")) return;
+  try {
+    await api("/api/me/delete", { method: "POST", json: { password: e.target.elements.password.value } });
+    e.target.reset();
+    me = null;
+    renderUserbar();
+    location.hash = "#/";
+    showView();
+    alert("Your account has been deleted.");
+  } catch (err) { setMsg("#delete-msg", err.message, false); }
+});
+
+// ======================================================================
+// Header & auth
+// ======================================================================
+function renderUserbar() {
+  const bar = $("#userbar");
+  bar.replaceChildren();
+  if (!me) return;
+  const link = (href, label, title) => {
+    const a = el("a", "nav-link", label);
+    a.href = href;
+    a.title = title;
+    return a;
+  };
+  const bell = link("#/notifications", "🔔", "Notifications");
+  const badge = el("span", "badge");
+  badge.id = "notif-badge";
+  badge.hidden = true;
+  bell.append(badge);
+  const prof = link(profileLink(me.username), avatar(me.username, me.avatar, 26), "Your profile");
+  const out = el("button", "secondary small", "Log out");
+  out.onclick = async () => {
+    await api("/api/logout", { method: "POST" });
+    me = null;
+    renderUserbar();
+    location.hash = "#/";
+    showView();
+  };
+  bar.append(link("#/drive", "🗂️", "Drive"), bell, link("#/settings", "⚙️", "Settings"), prof, out);
+  checkNotifications();
+}
+
+$("#auth-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const mode = e.submitter?.dataset.mode || "login";
+  const f = e.target.elements;
+  $("#auth-error").textContent = "";
+  try {
+    const data = await api(`/api/${mode}`, {
+      method: "POST",
+      json: { username: f.username.value, password: f.password.value },
+    });
+    me = data.user;
+    e.target.reset();
+    renderUserbar();
+    showView();
+  } catch (err) {
+    $("#auth-error").textContent = err.message;
+  }
+});
+
+// ======================================================================
+// Routing:  #/  #/following  #/u/name  #/tag/x  #/p/123
+//           #/notifications  #/settings  #/drive  #/drive/123
+// ======================================================================
+function parseRoute() {
+  const h = location.hash.replace(/^#\/?/, "");
+  let m;
+  if ((m = h.match(/^u\/(\w{1,20})$/))) return { name: "user", user: m[1] };
+  if ((m = h.match(/^tag\/(\w{1,50})$/))) return { name: "tag", tag: m[1].toLowerCase() };
+  if ((m = h.match(/^p\/(\d+)$/))) return { name: "post", id: Number(m[1]) };
+  if ((m = h.match(/^drive(?:\/(\d+))?$/))) return { name: "drive", folder: m[1] ? Number(m[1]) : null };
+  if (["following", "notifications", "settings"].includes(h)) return { name: h };
+  return { name: "all" };
+}
+
+function showView() {
+  view = parseRoute();
+  const needsLogin = ["following", "notifications", "settings", "drive"].includes(view.name);
+  $("#auth").hidden = !!me;
+  for (const id of ["#feed-view", "#notifications-view", "#settings-view", "#drive-view"]) $(id).hidden = true;
+  window.scrollTo(0, 0);
+  if (needsLogin && !me) return;   // only the login form
+
+  if (view.name === "notifications") {
+    $("#notifications-view").hidden = false;
+    loadNotifications();
+  } else if (view.name === "settings") {
+    $("#settings-view").hidden = false;
+    loadSettings();
+  } else if (view.name === "drive") {
+    $("#drive-view").hidden = false;
+    if (!driveMain) {
+      driveMain = createDrive($("#drive-main"), {
+        mode: "manage",
+        onNavigate: (id) => {
+          const target = driveRouteFor(id);
+          if (location.hash === target) driveMain.open(id); else location.hash = target;
+        },
+      });
+    }
+    driveMain.open(view.folder);
+  } else {
+    const onProfile = view.name === "user";
+    const ownProfile = onProfile && me && view.user.toLowerCase() === me.username.toLowerCase();
+    $("#feed-view").hidden = false;
+    $("#tabs").hidden = !me || !["all", "following"].includes(view.name);
+    document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.view === view.name));
+    $("#composer").hidden = !me || view.name === "tag" || view.name === "post" || (onProfile && !ownProfile);
+    $("#profile").hidden = !onProfile;
+    if (onProfile) loadProfile(view.user);
+    $("#tag-head").hidden = view.name !== "tag";
+    if (view.name === "tag") $("#tag-name").textContent = "#" + view.tag;
+    $("#post-back").hidden = view.name !== "post";
+    $("#feed-head").hidden = view.name === "post";
+    loadFeed();
+  }
+}
+
+window.addEventListener("hashchange", showView);
+
+// ---------- Start ----------
+(async () => {
+  const data = await api("/api/me").catch(() => ({ user: null }));
+  me = data.user;
+  renderUserbar();
+  showView();
+})();

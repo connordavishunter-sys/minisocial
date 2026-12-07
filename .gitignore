@@ -1,0 +1,6 @@
+# Your data: the database and uploaded files stay on your machine
+social.db
+social.db-*
+uploads/
+__pycache__/
+*.pyc

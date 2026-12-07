@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MiniSocial</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1><a href="#/">MiniSocial</a></h1>
+    <nav id="userbar"></nav>
+  </header>
+
+  <main>
+    <!-- Log in / sign up -->
+    <section id="auth" class="card" hidden>
+      <form id="auth-form">
+        <input name="username" placeholder="Username" autocomplete="username" required>
+        <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+        <div class="row">
+          <button type="submit" data-mode="login">Log in</button>
+          <button type="submit" data-mode="signup" class="secondary">Sign up</button>
+        </div>
+        <p class="error" id="auth-error"></p>
+      </form>
+    </section>
+
+    <!-- ===== Feeds: everyone, following, profile, hashtag, single post ===== -->
+    <div id="feed-view" hidden>
+      <section id="profile" class="card" hidden>
+        <a href="#/" class="muted">← Back to feed</a>
+        <div class="profile-top">
+          <span id="profile-avatar"></span>
+          <div class="grow">
+            <h2 id="profile-name"></h2>
+            <span class="muted" id="profile-joined"></span>
+          </div>
+          <button id="follow-btn" hidden>Follow</button>
+        </div>
+        <p id="profile-bio" class="rich"></p>
+        <div class="stats muted">
+          <span><strong id="stat-posts">0</strong> posts</span>
+          <span><strong id="stat-followers">0</strong> followers</span>
+          <span><strong id="stat-following">0</strong> following</span>
+        </div>
+      </section>
+
+      <section id="tag-head" class="card" hidden>
+        <a href="#/" class="muted">← Back to feed</a>
+        <h2 id="tag-name"></h2>
+        <span class="muted">Posts with this hashtag, newest first</span>
+      </section>
+
+      <div id="post-back" hidden><a href="#/" class="muted">← Back to feed</a></div>
+
+      <section id="composer" class="card" hidden></section>
+
+      <nav id="tabs" class="tabs" hidden>
+        <a href="#/" data-view="all">Everyone</a>
+        <a href="#/following" data-view="following">Following</a>
+      </nav>
+
+      <div class="row feed-head" id="feed-head">
+        <span class="muted">Newest first</span>
+        <button id="refresh" class="link">↻ Refresh</button>
+      </div>
+      <button id="new-banner" class="wide" hidden></button>
+      <section id="feed"></section>
+      <button id="more" class="secondary wide" hidden>Load older posts</button>
+      <p id="empty" class="muted center" hidden></p>
+    </div>
+
+    <!-- ===== Notifications ===== -->
+    <section id="notifications-view" hidden>
+      <h2 class="page-title">Notifications</h2>
+      <div id="notif-list"></div>
+    </section>
+
+    <!-- ===== Settings ===== -->
+    <section id="settings-view" hidden>
+      <h2 class="page-title">Settings</h2>
+      <div class="card">
+        <h3>Profile</h3>
+        <div class="row">
+          <span id="settings-avatar"></span>
+          <label class="button secondary">Upload picture
+            <input type="file" id="avatar-input" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
+          </label>
+          <button id="avatar-remove" class="link danger" type="button">Remove</button>
+        </div>
+        <p class="error" id="avatar-error"></p>
+        <form id="bio-form">
+          <label class="muted" for="bio-input">Bio</label>
+          <textarea id="bio-input" name="bio" maxlength="160" rows="2" placeholder="Tell people a little about yourself"></textarea>
+          <div class="row">
+            <span class="muted" id="bio-counter">0/160</span>
+            <button type="submit">Save bio</button>
+          </div>
+          <p class="msg" id="bio-msg"></p>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3>Change password</h3>
+        <form id="password-form">
+          <input type="password" name="current" placeholder="Current password" autocomplete="current-password" required>
+          <input type="password" name="new" placeholder="New password (6+ characters)" autocomplete="new-password" required>
+          <input type="password" name="confirm" placeholder="Repeat new password" autocomplete="new-password" required>
+          <div class="row"><button type="submit">Change password</button></div>
+          <p class="msg" id="password-msg"></p>
+        </form>
+      </div>
+
+      <div class="card danger-zone">
+        <h3>Delete account</h3>
+        <p class="muted">Permanently deletes your profile, posts, replies, likes, follows and every file in your Drive. This can't be undone.</p>
+        <form id="delete-form">
+          <input type="password" name="password" placeholder="Enter your password to confirm" autocomplete="current-password" required>
+          <div class="row"><button type="submit" class="danger-btn">Delete my account</button></div>
+          <p class="msg" id="delete-msg"></p>
+        </form>
+      </div>
+    </section>
+
+    <!-- ===== Drive ===== -->
+    <section id="drive-view" hidden>
+      <h2 class="page-title">Drive</h2>
+      <div class="card" id="drive-main"></div>
+    </section>
+  </main>
+
+  <!-- ===== Media viewer ===== -->
+  <div id="viewer" class="overlay" hidden>
+    <div class="viewer-top">
+      <span id="viewer-name"></span>
+      <span class="muted" id="viewer-meta"></span>
+      <a id="viewer-download" class="button" download>⬇ Download</a>
+      <button id="viewer-close" class="icon-btn" title="Close (Esc)">✕</button>
+    </div>
+    <button id="viewer-prev" class="viewer-nav prev" title="Previous (←)">‹</button>
+    <div id="viewer-stage"></div>
+    <button id="viewer-next" class="viewer-nav next" title="Next (→)">›</button>
+  </div>
+
+  <!-- ===== Drive picker (for attachments) ===== -->
+  <div id="picker" class="overlay modal-overlay" hidden>
+    <div class="modal">
+      <div class="row modal-head">
+        <h3>Attach from your Drive</h3>
+        <button class="icon-btn" id="picker-close" title="Close">✕</button>
+      </div>
+      <div id="picker-drive"></div>
+      <div class="row modal-foot">
+        <span class="muted" id="picker-count">Nothing selected</span>
+        <button id="picker-done" disabled>Attach</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== Text file editor ===== -->
+  <div id="text-editor" class="overlay modal-overlay" hidden>
+    <form class="modal" id="text-form">
+      <div class="row modal-head">
+        <h3 id="text-title">New text file</h3>
+        <button type="button" class="icon-btn" id="text-close" title="Close">✕</button>
+      </div>
+      <input name="name" placeholder="File name, e.g. notes.txt" required>
+      <textarea name="content" rows="14" class="mono" placeholder="Write something…"></textarea>
+      <div class="row">
+        <p class="error" id="text-error"></p>
+        <button type="submit">Save</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- ===== Templates ===== -->
+  <template id="drive-tpl">
+    <div class="drive">
+      <div class="drive-toolbar">
+        <button type="button" class="secondary" data-act="folder">📁 New folder</button>
+        <button type="button" class="secondary" data-act="file">📝 New text file</button>
+        <label class="button secondary">⬆ Upload files<input type="file" multiple hidden data-upload="files"></label>
+        <label class="button secondary">⬆ Upload folder<input type="file" webkitdirectory hidden data-upload="folder"></label>
+      </div>
+      <div class="usage"><div class="usage-bar"><span></span></div><span class="muted usage-text"></span></div>
+      <nav class="crumbs"></nav>
+      <div class="uploads"></div>
+      <div class="drive-list"></div>
+    </div>
+  </template>
+
+  <template id="composer-tpl">
+    <form class="composer">
+      <div class="toolbar">
+        <button type="button" data-fmt="bold" title="Bold (Ctrl+B)"><b>B</b></button>
+        <button type="button" data-fmt="italic" title="Italic (Ctrl+I)"><i>I</i></button>
+        <button type="button" data-fmt="strike" title="Strikethrough"><s>S</s></button>
+        <button type="button" data-fmt="code" title="Code">&lt;/&gt;</button>
+        <button type="button" data-fmt="link" title="Link">🔗</button>
+        <button type="button" data-fmt="quote" title="Quote">❝</button>
+        <button type="button" data-fmt="list" title="Bulleted list">•≡</button>
+      </div>
+      <textarea name="body" rows="3"></textarea>
+      <div class="pending"></div>
+      <div class="row">
+        <button type="button" class="link attach">📎 Attach</button>
+        <span class="muted counter"></span>
+        <button type="button" class="secondary cancel" hidden>Cancel</button>
+        <button type="submit">Post</button>
+      </div>
+      <p class="error"></p>
+    </form>
+  </template>
+
+  <template id="post-tpl">
+    <article class="card post">
+      <div class="avatar-col"></div>
+      <div class="post-main">
+        <div class="meta">
+          <a class="author"></a>
+          <a class="muted time"></a>
+          <span class="muted edited" hidden>· edited</span>
+        </div>
+        <div class="body rich"></div>
+        <div class="edit-slot"></div>
+        <div class="attach-slot"></div>
+        <div class="actions">
+          <button class="link like">♡ <span class="like-count">0</span></button>
+          <button class="link toggle-replies">💬 <span class="reply-count">0</span></button>
+          <button class="link edit" hidden>Edit</button>
+          <button class="link danger delete" hidden>Delete</button>
+        </div>
+        <div class="replies" hidden>
+          <ul class="reply-list"></ul>
+          <div class="reply-slot"></div>
+        </div>
+      </div>
+    </article>
+  </template>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
