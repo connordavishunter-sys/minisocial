@@ -41,6 +41,8 @@ MAX_JSON = 2 * MB
 MAX_POST_LEN = 2000
 MAX_REPLY_LEN = 1000
 MAX_BIO_LEN = 160
+MAX_MESSAGE_LEN = 2000
+MESSAGE_PAGE = 50
 MAX_ATTACHMENTS = 10
 PAGE_SIZE = 20
 SESSION_SECONDS = 30 * 24 * 3600
@@ -130,6 +132,24 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at INTEGER NOT NULL,
     read       INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS bookmarks (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id    INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, post_id)
+);
+-- Direct messages: a conversation is every message between the same two people.
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body         TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    read_at      INTEGER,
+    CHECK (sender_id != recipient_id)
+);
+CREATE INDEX IF NOT EXISTS idx_msg_pair      ON messages(sender_id, recipient_id, id);
+CREATE INDEX IF NOT EXISTS idx_msg_unread    ON messages(recipient_id, read_at);
 CREATE INDEX IF NOT EXISTS idx_likes_post      ON likes(post_id);
 CREATE INDEX IF NOT EXISTS idx_replies_post    ON replies(post_id);
 CREATE INDEX IF NOT EXISTS idx_posts_user      ON posts(user_id, id);
@@ -737,14 +757,25 @@ def attachments_for(db, column, ids):
     return out
 
 
+def bookmarked_ids(db, uid, ids):
+    if not uid or not ids:
+        return set()
+    marks = ",".join("?" * len(ids))
+    return {r[0] for r in db.execute(
+        f"SELECT post_id FROM bookmarks WHERE user_id = ? AND post_id IN ({marks})", (uid, *ids))}
+
+
 def posts_json(db, rows, uid):
-    atts = attachments_for(db, "post_id", [r["id"] for r in rows])
+    ids = [r["id"] for r in rows]
+    atts = attachments_for(db, "post_id", ids)
+    saved = bookmarked_ids(db, uid, ids)
     return [{
         "id": r["id"], "body": r["body"], "created_at": r["created_at"],
         "edited_at": r["edited_at"], "author": r["username"],
         "avatar": avatar_url(r["avatar"]), "mine": r["user_id"] == uid,
         "like_count": r["like_count"], "reply_count": r["reply_count"],
-        "liked": bool(r["liked"]), "attachments": atts[r["id"]],
+        "liked": bool(r["liked"]), "bookmarked": r["id"] in saved,
+        "attachments": atts[r["id"]],
     } for r in rows]
 
 
@@ -758,19 +789,38 @@ def find_user(h, username):
 
 def feed_filter(h, uid):
     """Which posts a feed shows. Order is always newest first, never ranked.
-    ?user=NAME | ?tag=TAG | ?feed=following | (everyone)"""
+    ?user=NAME | ?tag=TAG | ?q=WORDS | ?feed=following | ?feed=bookmarks | (everyone)"""
     username = h.query.get("user", [""])[0]
     if username:
         return "p.user_id = ?", [find_user(h, username)["id"]]
     tag = h.query.get("tag", [""])[0]
     if tag:
         return "p.id IN (SELECT post_id FROM post_tags WHERE tag = ?)", [tag.lower()]
-    if h.query.get("feed", ["all"])[0] == "following":
+    words = search_words(h)
+    if words:
+        # every word must appear in the post or be the author's name
+        return " AND ".join(["(p.body LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\')"] * len(words)), \
+            [p for w in words for p in (w, w)]
+    feed = h.query.get("feed", ["all"])[0]
+    if feed == "bookmarks":
+        if not uid:
+            raise ApiError(401, "Please log in")
+        return "p.id IN (SELECT post_id FROM bookmarks WHERE user_id = ?)", [uid]
+    if feed == "following":
         if not uid:
             raise ApiError(401, "Please log in")
         return ("(p.user_id = ? OR p.user_id IN "
                 "(SELECT followee_id FROM follows WHERE follower_id = ?))"), [uid, uid]
     return "1", []
+
+
+def like_pattern(word):
+    return "%" + re.sub(r"([\\%_])", r"\\\1", word) + "%"
+
+
+def search_words(h):
+    q = h.query.get("q", [""])[0].strip()[:100]
+    return [like_pattern(w) for w in q.split()[:8]]
 
 
 def api_list_posts(h):
@@ -786,7 +836,8 @@ def api_list_posts(h):
 
 def api_count_new(h):
     where, params = feed_filter(h, h.uid())
-    count = h.db.execute(f"SELECT COUNT(*) FROM posts p WHERE {where} AND p.id > ?",
+    count = h.db.execute(f"SELECT COUNT(*) FROM posts p JOIN users u ON u.id = p.user_id "
+                         f"WHERE {where} AND p.id > ?",
                          (*params, h.int_param("after"))).fetchone()[0]
     h.send_json({"count": count})
 
@@ -903,6 +954,20 @@ def api_toggle_like(h, post_id):
     h.send_json({"liked": liked, "like_count": count})
 
 
+def api_toggle_bookmark(h, post_id):
+    user = h.require_user()
+    post = h.db.execute("SELECT id FROM posts WHERE id = ?", (int(post_id),)).fetchone()
+    if not post:
+        raise ApiError(404, "Post not found")
+    with h.db:
+        saved = h.db.execute("DELETE FROM bookmarks WHERE user_id = ? AND post_id = ?",
+                             (user["id"], post["id"])).rowcount == 0
+        if saved:
+            h.db.execute("INSERT INTO bookmarks (user_id, post_id, created_at) VALUES (?, ?, ?)",
+                         (user["id"], post["id"], int(time.time())))
+    h.send_json({"bookmarked": saved})
+
+
 def replies_json(db, rows, uid):
     atts = attachments_for(db, "reply_id", [r["id"] for r in rows])
     return [{"id": r["id"], "body": r["body"], "created_at": r["created_at"],
@@ -1010,6 +1075,29 @@ def api_profile(h, username):
     }})
 
 
+def api_search_people(h):
+    """People and hashtags matching ?q= (posts come from /api/posts?q=)."""
+    q = h.query.get("q", [""])[0].strip().lstrip("@#")[:50]
+    if not q:
+        return h.send_json({"users": [], "tags": []})
+    pat = like_pattern(q.split()[0])
+    users = h.db.execute("""
+        SELECT u.username, u.bio, u.avatar,
+               (SELECT COUNT(*) FROM follows f WHERE f.followee_id = u.id) AS followers
+        FROM users u WHERE u.username LIKE ? ESCAPE '\\'
+        ORDER BY (u.username = ? COLLATE NOCASE) DESC, followers DESC, u.username LIMIT 8""",
+        (pat, q)).fetchall()
+    tags = h.db.execute("""
+        SELECT tag, COUNT(*) AS n FROM post_tags WHERE tag LIKE ? ESCAPE '\\'
+        GROUP BY tag ORDER BY (tag = lower(?)) DESC, n DESC, tag LIMIT 10""",
+        (pat.lower(), q)).fetchall()
+    h.send_json({
+        "users": [{"username": r["username"], "bio": r["bio"], "avatar": avatar_url(r["avatar"]),
+                   "followers": r["followers"]} for r in users],
+        "tags": [{"tag": r["tag"], "count": r["n"]} for r in tags],
+    })
+
+
 def api_toggle_follow(h, username):
     me = h.require_user()
     user = find_user(h, username)
@@ -1044,12 +1132,15 @@ def api_notifications(h):
 
 
 def api_unread_count(h):
+    """Unread notifications and unread direct messages, for the header badges."""
     user = h.current_user()
-    count = 0
+    count = messages = 0
     if user:
         count = h.db.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND read = 0",
                              (user["id"],)).fetchone()[0]
-    h.send_json({"count": count})
+        messages = h.db.execute("SELECT COUNT(*) FROM messages WHERE recipient_id = ? AND read_at IS NULL",
+                                (user["id"],)).fetchone()[0]
+    h.send_json({"count": count, "messages": messages})
 
 
 def api_mark_read(h):
@@ -1057,6 +1148,82 @@ def api_mark_read(h):
     with h.db:
         h.db.execute("UPDATE notifications SET read = 1 WHERE user_id = ? AND read = 0", (user["id"],))
     h.send_json({"ok": True})
+
+
+# ======================================================================
+# Direct messages
+# ======================================================================
+
+def message_dict(r, uid):
+    return {"id": r["id"], "body": r["body"], "created_at": r["created_at"],
+            "mine": r["sender_id"] == uid}
+
+
+def api_inbox(h):
+    """One row per conversation, the most recently active first."""
+    me = h.require_user()
+    rows = h.db.execute("""
+        WITH mine AS (
+            SELECT id, CASE WHEN sender_id = :me THEN recipient_id ELSE sender_id END AS other,
+                   recipient_id = :me AND read_at IS NULL AS unread
+            FROM messages WHERE sender_id = :me OR recipient_id = :me
+        ), convo AS (
+            SELECT other, MAX(id) AS last_id, SUM(unread) AS unread FROM mine GROUP BY other
+        )
+        SELECT c.other, c.unread, u.username, u.avatar,
+               m.id, m.body, m.created_at, m.sender_id
+        FROM convo c JOIN users u ON u.id = c.other JOIN messages m ON m.id = c.last_id
+        ORDER BY c.last_id DESC LIMIT 100""", {"me": me["id"]}).fetchall()
+    h.send_json({"conversations": [{
+        "username": r["username"], "avatar": avatar_url(r["avatar"]), "unread": r["unread"],
+        "last": {**message_dict(r, me["id"]), "body": r["body"][:140]},
+    } for r in rows]})
+
+
+def api_thread(h, username):
+    """Messages with one person. ?after=ID for newer ones (polling),
+    ?before=ID for an older page; otherwise the latest page. Oldest first."""
+    me = h.require_user()
+    other = find_user(h, username)
+    pair = "((sender_id = :me AND recipient_id = :them) OR (sender_id = :them AND recipient_id = :me))"
+    args = {"me": me["id"], "them": other["id"]}
+    after, before = h.int_param("after"), h.int_param("before")
+    has_more = False
+    if after:
+        rows = h.db.execute(f"SELECT * FROM messages WHERE {pair} AND id > :after ORDER BY id LIMIT 200",
+                            {**args, "after": after}).fetchall()
+    else:
+        rows = h.db.execute(f"SELECT * FROM messages WHERE {pair} AND id < :before "
+                            "ORDER BY id DESC LIMIT :n",
+                            {**args, "before": before or 2**62, "n": MESSAGE_PAGE + 1}).fetchall()
+        has_more = len(rows) > MESSAGE_PAGE
+        rows = rows[:MESSAGE_PAGE][::-1]
+    with h.db:   # opening the conversation reads everything they sent
+        h.db.execute("UPDATE messages SET read_at = ? WHERE sender_id = ? AND recipient_id = ? "
+                     "AND read_at IS NULL", (int(time.time()), other["id"], me["id"]))
+    seen = h.db.execute("SELECT MAX(id) FROM messages WHERE sender_id = ? AND recipient_id = ? "
+                        "AND read_at IS NOT NULL", (me["id"], other["id"])).fetchone()[0]
+    h.send_json({
+        "user": {"username": other["username"], "avatar": avatar_url(other["avatar"]),
+                 "is_me": other["id"] == me["id"]},
+        "messages": [message_dict(r, me["id"]) for r in rows],
+        "has_more": has_more, "seen_upto": seen or 0,
+    })
+
+
+def api_send_message(h, username):
+    me = h.require_user()
+    other = find_user(h, username)
+    if other["id"] == me["id"]:
+        raise ApiError(400, "You can't message yourself")
+    body = clean_text(h.read_json().get("body"), MAX_MESSAGE_LEN, "Messages")
+    if not body:
+        raise ApiError(400, "Write a message first")
+    with h.db:
+        msg_id = h.db.execute("INSERT INTO messages (sender_id, recipient_id, body, created_at) "
+                              "VALUES (?, ?, ?, ?)", (me["id"], other["id"], body, int(time.time()))).lastrowid
+    row = h.db.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+    h.send_json({"message": message_dict(row, me["id"])}, 201)
 
 
 # ======================================================================
@@ -1293,16 +1460,21 @@ ROUTES = [
     ("PATCH",  r"/api/posts/(\d+)",                 api_edit_post),
     ("DELETE", r"/api/posts/(\d+)",                 api_delete_post),
     ("POST",   r"/api/posts/(\d+)/like",            api_toggle_like),
+    ("POST",   r"/api/posts/(\d+)/bookmark",        api_toggle_bookmark),
     ("GET",    r"/api/posts/(\d+)/replies",         api_list_replies),
     ("POST",   r"/api/posts/(\d+)/replies",         api_create_reply),
     ("DELETE", r"/api/replies/(\d+)",               api_delete_reply),
     ("DELETE", r"/api/attachments/(\d+)",           api_delete_attachment),
     ("GET",    r"/media/(\d+)/[^/]+",               api_media),
+    ("GET",    r"/api/search",                      api_search_people),
     ("GET",    r"/api/users/(\w{1,20})",            api_profile),
     ("POST",   r"/api/users/(\w{1,20})/follow",     api_toggle_follow),
     ("GET",    r"/api/notifications",               api_notifications),
     ("GET",    r"/api/notifications/unread",        api_unread_count),
     ("POST",   r"/api/notifications/read",          api_mark_read),
+    ("GET",    r"/api/messages",                    api_inbox),
+    ("GET",    r"/api/messages/(\w{1,20})",         api_thread),
+    ("POST",   r"/api/messages/(\w{1,20})",         api_send_message),
     ("GET",    r"/api/drive",                       api_drive_list),
     ("POST",   r"/api/drive/folders",               api_drive_new_folder),
     ("POST",   r"/api/drive/files",                 api_drive_new_file),

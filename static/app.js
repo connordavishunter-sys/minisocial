@@ -2,7 +2,8 @@
 "use strict";
 
 const POLL_MS = 30_000;          // how often to check for new posts / notifications
-const MAX_POST = 2000, MAX_REPLY = 1000, MAX_BIO = 160, MAX_ATTACH = 10;
+const DM_POLL_MS = 4_000;        // how often an open conversation checks for new messages
+const MAX_POST = 2000, MAX_REPLY = 1000, MAX_BIO = 160, MAX_ATTACH = 10, MAX_MESSAGE = 2000;
 
 let me = null;                   // { id, username, bio, avatar } or null
 let view = { name: "all" };
@@ -844,6 +845,23 @@ function renderPost(post, { openReplies = false } = {}) {
     } catch (err) { alert(err.message); }
   };
 
+  // Bookmark
+  const saveBtn = $(".bookmark", node);
+  const setSaved = (saved) => {
+    saveBtn.classList.toggle("saved", saved);
+    saveBtn.textContent = saved ? "★ Saved" : "☆ Save";
+    saveBtn.title = saved ? "Remove from bookmarks" : "Bookmark";
+  };
+  setSaved(post.bookmarked);
+  saveBtn.hidden = !me;
+  saveBtn.onclick = async () => {
+    try {
+      const r = await api(`/api/posts/${post.id}/bookmark`, { method: "POST" });
+      post.bookmarked = r.bookmarked;
+      setSaved(r.bookmarked);
+    } catch (err) { alert(err.message); }
+  };
+
   // Edit
   const editSlot = $(".edit-slot", node);
   const editBtn = $(".edit", node);
@@ -926,7 +944,9 @@ function bumpStat(sel, n) {
 function feedQuery() {
   if (view.name === "user") return `user=${encodeURIComponent(view.user)}`;
   if (view.name === "tag") return `tag=${encodeURIComponent(view.tag)}`;
+  if (view.name === "search") return `q=${encodeURIComponent(view.q)}`;
   if (view.name === "following") return "feed=following";
+  if (view.name === "bookmarks") return "feed=bookmarks";
   return "";
 }
 
@@ -936,6 +956,8 @@ function showEmpty() {
     following: "Nothing here yet. Follow people to see their posts.",
     user: "No posts yet.",
     tag: "No posts with this hashtag yet.",
+    search: view.q ? "No posts match your search." : "Type something to search.",
+    bookmarks: "No bookmarks yet. Press ☆ Save on a post to keep it here.",
   }[view.name] || "No posts yet. Be the first!";
   empty.hidden = false;
 }
@@ -957,6 +979,12 @@ async function loadFeed(append = false) {
     }
     $("#more").hidden = true;
     $("#new-banner").hidden = true;
+    return;
+  }
+  if (view.name === "search" && !view.q) {
+    feed.replaceChildren();
+    $("#more").hidden = $("#new-banner").hidden = true;
+    showEmpty();
     return;
   }
   const params = new URLSearchParams(feedQuery());
@@ -999,7 +1027,8 @@ $("#composer").append(mainComposer);
 
 // ---- "new posts" banner & notification badge (polling) ----
 async function checkForNew() {
-  if (document.hidden || $("#feed-view").hidden || view.name === "post") return;
+  if (document.hidden || $("#feed-view").hidden || ["post", "bookmarks"].includes(view.name)) return;
+  if (view.name === "search" && !view.q) return;
   const params = new URLSearchParams(feedQuery());
   params.set("after", newestId);
   const token = loadToken;
@@ -1012,8 +1041,8 @@ async function checkForNew() {
   } catch { /* offline or server restarting: try again next time */ }
 }
 
-function setBadge(n) {
-  const b = $("#notif-badge");
+function setBadge(n, id = "#notif-badge") {
+  const b = $(id);
   if (!b) return;
   b.hidden = n === 0;
   b.textContent = n > 99 ? "99+" : n;
@@ -1022,8 +1051,11 @@ function setBadge(n) {
 async function checkNotifications() {
   if (!me || document.hidden) return;
   try {
-    const { count } = await api("/api/notifications/unread");
+    const { count, messages } = await api("/api/notifications/unread");
     setBadge(count);
+    setBadge(messages, "#dm-badge");
+    if (view.name === "inbox" && messages !== lastInboxUnread) loadInbox(false);
+    lastInboxUnread = messages;
   } catch { /* try again later */ }
 }
 
@@ -1045,6 +1077,10 @@ async function loadProfile(username) {
     $("#stat-posts").textContent = user.post_count;
     $("#stat-followers").textContent = user.follower_count;
     $("#stat-following").textContent = user.following_count;
+
+    const msgBtn = $("#message-btn");
+    msgBtn.hidden = !me || user.is_me;
+    msgBtn.href = `#/messages/${encodeURIComponent(user.username)}`;
 
     const btn = $("#follow-btn");
     btn.hidden = !me || user.is_me;
@@ -1068,6 +1104,7 @@ async function loadProfile(username) {
     $("#profile-joined").textContent = "";
     $("#profile-bio").replaceChildren();
     $("#follow-btn").hidden = true;
+    $("#message-btn").hidden = true;
   }
 }
 
@@ -1182,23 +1219,271 @@ $("#delete-form").addEventListener("submit", async (e) => {
 });
 
 // ======================================================================
+// Direct messages
+// ======================================================================
+let lastInboxUnread = -1;
+const dm = { user: null, messages: [], hasMore: false, seenUpto: 0, busy: false };
+
+async function loadInbox(showLoading = true) {
+  const box = $("#inbox-list");
+  if (showLoading) box.replaceChildren(el("p", "muted center", "Loading…"));
+  try {
+    const { conversations } = await api("/api/messages");
+    if (view.name !== "inbox") return;
+    box.replaceChildren();
+    if (!conversations.length) {
+      box.append(el("p", "muted center", "No conversations yet. Start one above, or press Message on someone's profile."));
+    }
+    for (const c of conversations) {
+      const snippet = (c.last.mine ? "You: " : "") + stripMarkdown(c.last.body);
+      const top = el("div", "top", el("strong", null, "@" + c.username),
+        el("span", "muted", timeAgo(c.last.created_at)));
+      const a = el("a", "card convo" + (c.unread ? " unread" : ""), avatar(c.username, c.avatar, 44),
+        el("div", "grow", top, el("div", "snippet", snippet)),
+        c.unread ? el("span", "count", c.unread > 99 ? "99+" : String(c.unread)) : null);
+      a.href = `#/messages/${encodeURIComponent(c.username)}`;
+      box.append(a);
+    }
+  } catch (err) {
+    box.replaceChildren(el("p", "error", err.message));
+  }
+}
+
+$("#new-dm-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = $("#new-dm-input").value.trim().replace(/^@/, "");
+  const err = $("#new-dm-error");
+  err.textContent = "";
+  if (!/^\w{1,20}$/.test(name)) return (err.textContent = "Usernames are letters, numbers and _");
+  if (name.toLowerCase() === me.username.toLowerCase()) return (err.textContent = "You can't message yourself");
+  try {
+    const { user } = await api(`/api/users/${encodeURIComponent(name)}`);
+    $("#new-dm-input").value = "";
+    location.hash = `#/messages/${encodeURIComponent(user.username)}`;
+  } catch { err.textContent = `There's no one called @${name}`; }
+});
+
+const dayLabel = (t) => new Date(t * 1000).toLocaleDateString(undefined,
+  { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+const clock = (t) => new Date(t * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+
+// Redraws the whole conversation; mode "bottom" scrolls to the newest message,
+// "keep" keeps the view still (used when older messages are added on top).
+function drawThread(mode) {
+  const scroller = $("#thread-scroll");
+  const fromBottom = scroller.scrollHeight - scroller.scrollTop;
+  const nearBottom = fromBottom - scroller.clientHeight < 80;
+  const list = $("#thread-list");
+  list.replaceChildren();
+  let day = "";
+  const lastMine = dm.messages.findLast((m) => m.mine);
+  for (const m of dm.messages) {
+    const d = dayLabel(m.created_at);
+    if (d !== day) { list.append(el("div", "dm-day", d)); day = d; }
+    let when = clock(m.created_at);
+    if (m === lastMine && m.id <= dm.seenUpto) when += " · Seen";
+    const bubble = el("div", "bubble rich", renderRich(m.body));
+    bubble.title = new Date(m.created_at * 1000).toLocaleString();
+    list.append(el("div", "dm" + (m.mine ? " mine" : ""), bubble, el("div", "when", when)));
+  }
+  $("#thread-empty").hidden = dm.messages.length > 0;
+  $("#thread-more").hidden = !dm.hasMore;
+  if (mode === "bottom" || (mode !== "keep" && nearBottom)) scroller.scrollTop = scroller.scrollHeight;
+  else if (mode === "keep") scroller.scrollTop = scroller.scrollHeight - fromBottom;
+}
+
+async function openThread(username) {
+  Object.assign(dm, { user: null, messages: [], hasMore: false, seenUpto: 0 });
+  const who = $("#thread-who");
+  who.replaceChildren(el("span", "muted", "Loading…"));
+  $("#thread-list").replaceChildren();
+  $("#thread-empty").hidden = $("#thread-more").hidden = true;
+  $("#dm-error").textContent = "";
+  const form = $("#dm-form");
+  form.hidden = true;
+  try {
+    const r = await api(`/api/messages/${encodeURIComponent(username)}`);
+    if (view.name !== "thread" || view.user !== username) return;
+    Object.assign(dm, { user: r.user, messages: r.messages, hasMore: r.has_more, seenUpto: r.seen_upto });
+    who.replaceChildren(avatar(r.user.username, r.user.avatar, 32), "@" + r.user.username);
+    who.href = profileLink(r.user.username);
+    form.hidden = r.user.is_me;
+    if (r.user.is_me) $("#dm-error").textContent = "You can't message yourself.";
+    drawThread("bottom");
+    if (!r.user.is_me) form.elements.body.focus();
+    checkNotifications();   // the badge drops now that these are read
+  } catch (err) {
+    who.replaceChildren(el("span", "error", err.message));
+  }
+}
+
+$("#thread-more").onclick = async () => {
+  if (!dm.user || !dm.messages.length) return;
+  try {
+    const r = await api(`/api/messages/${encodeURIComponent(dm.user.username)}?before=${dm.messages[0].id}`);
+    dm.messages = [...r.messages, ...dm.messages];
+    dm.hasMore = r.has_more;
+    drawThread("keep");
+  } catch (err) { alert(err.message); }
+};
+
+async function pollThread() {
+  if (view.name !== "thread" || !dm.user || dm.user.is_me || document.hidden || dm.busy) return;
+  const name = dm.user.username;
+  const after = dm.messages.length ? dm.messages[dm.messages.length - 1].id : 0;
+  dm.busy = true;
+  try {
+    const r = await api(`/api/messages/${encodeURIComponent(name)}` + (after ? `?after=${after}` : ""));
+    if (view.name !== "thread" || dm.user?.username !== name) return;
+    const known = new Set(dm.messages.map((m) => m.id));
+    const fresh = r.messages.filter((m) => !known.has(m.id));
+    if (fresh.length || r.seen_upto !== dm.seenUpto) {
+      dm.messages.push(...fresh);
+      dm.seenUpto = r.seen_upto;
+      drawThread();
+    }
+    if (fresh.some((m) => !m.mine)) checkNotifications();
+  } catch { /* try again next time */ }
+  finally { dm.busy = false; }
+}
+setInterval(pollThread, DM_POLL_MS);
+
+const dmText = $("#dm-form").elements.body;
+const fitDmText = () => { dmText.style.height = "auto"; dmText.style.height = dmText.scrollHeight + 2 + "px"; };
+dmText.addEventListener("input", fitDmText);
+dmText.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $("#dm-form").requestSubmit();
+  }
+});
+
+$("#dm-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = dmText.value.trim();
+  const err = $("#dm-error");
+  err.textContent = "";
+  if (!body || !dm.user) return;
+  if (body.length > MAX_MESSAGE) return (err.textContent = `Messages are limited to ${MAX_MESSAGE} characters`);
+  const button = $("#dm-form button");
+  button.disabled = true;
+  try {
+    const { message } = await api(`/api/messages/${encodeURIComponent(dm.user.username)}`,
+      { method: "POST", json: { body } });
+    if (!dm.messages.some((m) => m.id === message.id)) dm.messages.push(message);
+    dmText.value = "";
+    fitDmText();
+    drawThread("bottom");
+  } catch (ex) { err.textContent = ex.message; }
+  button.disabled = false;
+  dmText.focus();
+});
+
+// ======================================================================
+// Theme: auto (follow the device) | light | dark, saved in this browser
+// ======================================================================
+const THEME_ICON = { auto: "🌓", light: "☀️", dark: "🌙" };
+const NEXT_THEME = { auto: "light", light: "dark", dark: "auto" };
+
+function getTheme() {
+  try { return localStorage.getItem("theme") || "auto"; } catch { return "auto"; }
+}
+
+function setTheme(theme) {
+  try {
+    if (theme === "auto") localStorage.removeItem("theme"); else localStorage.setItem("theme", theme);
+  } catch { /* storage blocked: still applies for this visit */ }
+  if (theme === "auto") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  showTheme(theme);
+}
+
+function showTheme(theme = getTheme()) {
+  const btn = $("#theme-btn");
+  if (btn) {
+    btn.textContent = THEME_ICON[theme];
+    btn.title = `Theme: ${theme[0].toUpperCase() + theme.slice(1)} (click to change)`;
+  }
+  document.querySelectorAll("#theme-choice button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.theme === theme);
+    b.setAttribute("aria-checked", b.dataset.theme === theme);
+  });
+}
+
+document.querySelectorAll("#theme-choice button").forEach((b) => {
+  b.onclick = () => setTheme(b.dataset.theme);
+});
+window.addEventListener("storage", (e) => {   // another tab changed it
+  if (e.key === "theme") setTheme(getTheme());
+});
+
+// ======================================================================
+// Search: people and hashtags on top, matching posts in the feed below
+// ======================================================================
+$("#search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = $("#search-input").value.trim();
+  location.hash = q ? `#/search/${encodeURIComponent(q)}` : "#/search";
+});
+
+async function loadSearchPeople(q) {
+  const box = $("#search-people");
+  box.replaceChildren();
+  if (!q) return;
+  try {
+    const { users, tags } = await api(`/api/search?${new URLSearchParams({ q })}`);
+    if (view.name !== "search" || view.q !== q) return;   // a newer search started
+    if (users.length) {
+      box.append(el("h3", null, "People"));
+      for (const u of users) {
+        const a = el("a", "person", avatar(u.username, u.avatar, 36),
+          el("div", "grow", el("strong", null, "@" + u.username),
+            el("div", "muted bio", u.bio || `${u.followers} follower${u.followers === 1 ? "" : "s"}`)));
+        a.href = profileLink(u.username);
+        box.append(a);
+      }
+    }
+    if (tags.length) {
+      box.append(el("h3", null, "Hashtags"));
+      const chips = el("div", "tag-chips");
+      for (const t of tags) {
+        const a = el("a", "tag-chip", "#" + t.tag, " ", el("span", "muted", String(t.count)));
+        a.href = `#/tag/${t.tag}`;
+        chips.append(a);
+      }
+      box.append(chips);
+    }
+    box.append(el("h3", null, "Posts"));
+  } catch { /* the posts below still show */ }
+}
+
+// ======================================================================
 // Header & auth
 // ======================================================================
 function renderUserbar() {
   const bar = $("#userbar");
   bar.replaceChildren();
-  if (!me) return;
   const link = (href, label, title) => {
     const a = el("a", "nav-link", label);
     a.href = href;
     a.title = title;
     return a;
   };
-  const bell = link("#/notifications", "🔔", "Notifications");
-  const badge = el("span", "badge");
-  badge.id = "notif-badge";
-  badge.hidden = true;
-  bell.append(badge);
+  const themeBtn = el("button", "theme-btn");
+  themeBtn.id = "theme-btn";
+  themeBtn.onclick = () => setTheme(NEXT_THEME[getTheme()]);
+  bar.append(link("#/search", "🔍", "Search"), themeBtn);
+  showTheme();
+  if (!me) return;
+  const withBadge = (a, id) => {
+    const badge = el("span", "badge");
+    badge.id = id;
+    badge.hidden = true;
+    a.append(badge);
+    return a;
+  };
+  const bell = withBadge(link("#/notifications", "🔔", "Notifications"), "notif-badge");
+  const chats = withBadge(link("#/messages", "💬", "Messages"), "dm-badge");
   const prof = link(profileLink(me.username), avatar(me.username, me.avatar, 26), "Your profile");
   const out = el("button", "secondary small", "Log out");
   out.onclick = async () => {
@@ -1208,7 +1493,7 @@ function renderUserbar() {
     location.hash = "#/";
     showView();
   };
-  bar.append(link("#/drive", "🗂️", "Drive"), bell, link("#/settings", "⚙️", "Settings"), prof, out);
+  bar.append(link("#/bookmarks", "🔖", "Bookmarks"), chats, link("#/drive", "🗂️", "Drive"), bell, link("#/settings", "⚙️", "Settings"), prof, out);
   checkNotifications();
 }
 
@@ -1233,6 +1518,7 @@ $("#auth-form").addEventListener("submit", async (e) => {
 
 // ======================================================================
 // Routing:  #/  #/following  #/u/name  #/tag/x  #/p/123
+//           #/search  #/search/words  #/bookmarks  #/messages  #/messages/name
 //           #/notifications  #/settings  #/drive  #/drive/123
 // ======================================================================
 function parseRoute() {
@@ -1241,20 +1527,36 @@ function parseRoute() {
   if ((m = h.match(/^u\/(\w{1,20})$/))) return { name: "user", user: m[1] };
   if ((m = h.match(/^tag\/(\w{1,50})$/))) return { name: "tag", tag: m[1].toLowerCase() };
   if ((m = h.match(/^p\/(\d+)$/))) return { name: "post", id: Number(m[1]) };
+  if ((m = h.match(/^messages\/(\w{1,20})$/))) return { name: "thread", user: m[1] };
+  if (h === "messages") return { name: "inbox" };
+  if ((m = h.match(/^search(?:\/(.*))?$/))) {
+    let q = "";
+    try { q = decodeURIComponent(m[1] || ""); } catch { /* bad link: empty search */ }
+    return { name: "search", q: q.trim() };
+  }
   if ((m = h.match(/^drive(?:\/(\d+))?$/))) return { name: "drive", folder: m[1] ? Number(m[1]) : null };
-  if (["following", "notifications", "settings"].includes(h)) return { name: h };
+  if (["following", "bookmarks", "notifications", "settings"].includes(h)) return { name: h };
   return { name: "all" };
 }
 
 function showView() {
   view = parseRoute();
-  const needsLogin = ["following", "notifications", "settings", "drive"].includes(view.name);
+  const needsLogin = ["following", "bookmarks", "notifications", "settings", "drive", "inbox", "thread"]
+    .includes(view.name);
   $("#auth").hidden = !!me;
-  for (const id of ["#feed-view", "#notifications-view", "#settings-view", "#drive-view"]) $(id).hidden = true;
+  for (const id of ["#feed-view", "#notifications-view", "#settings-view", "#drive-view", "#inbox-view",
+    "#thread-view"]) $(id).hidden = true;
   window.scrollTo(0, 0);
   if (needsLogin && !me) return;   // only the login form
 
-  if (view.name === "notifications") {
+  if (view.name === "inbox") {
+    $("#inbox-view").hidden = false;
+    $("#new-dm-error").textContent = "";
+    loadInbox();
+  } else if (view.name === "thread") {
+    $("#thread-view").hidden = false;
+    openThread(view.user);
+  } else if (view.name === "notifications") {
     $("#notifications-view").hidden = false;
     loadNotifications();
   } else if (view.name === "settings") {
@@ -1278,11 +1580,18 @@ function showView() {
     $("#feed-view").hidden = false;
     $("#tabs").hidden = !me || !["all", "following"].includes(view.name);
     document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.view === view.name));
-    $("#composer").hidden = !me || view.name === "tag" || view.name === "post" || (onProfile && !ownProfile);
+    $("#composer").hidden = !me || ["tag", "post", "search", "bookmarks"].includes(view.name) || (onProfile && !ownProfile);
     $("#profile").hidden = !onProfile;
     if (onProfile) loadProfile(view.user);
     $("#tag-head").hidden = view.name !== "tag";
     if (view.name === "tag") $("#tag-name").textContent = "#" + view.tag;
+    $("#search-head").hidden = view.name !== "search";
+    if (view.name === "search") {
+      $("#search-input").value = view.q;
+      if (!view.q) setTimeout(() => $("#search-input").focus());
+      loadSearchPeople(view.q);
+    }
+    $("#bookmarks-head").hidden = view.name !== "bookmarks";
     $("#post-back").hidden = view.name !== "post";
     $("#feed-head").hidden = view.name === "post";
     loadFeed();

@@ -5,6 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MiniSocial</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script>
+    // Apply the saved theme before the page draws, so it never flashes the wrong colours.
+    try {
+      const t = localStorage.getItem("theme");
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
 </head>
 <body>
   <header>
@@ -36,6 +43,7 @@
             <h2 id="profile-name"></h2>
             <span class="muted" id="profile-joined"></span>
           </div>
+          <a id="message-btn" class="button secondary" hidden>Message</a>
           <button id="follow-btn" hidden>Follow</button>
         </div>
         <p id="profile-bio" class="rich"></p>
@@ -50,6 +58,22 @@
         <a href="#/" class="muted">← Back to feed</a>
         <h2 id="tag-name"></h2>
         <span class="muted">Posts with this hashtag, newest first</span>
+      </section>
+
+      <section id="search-head" class="card" hidden>
+        <a href="#/" class="muted">← Back to feed</a>
+        <form id="search-form" class="search-form">
+          <input id="search-input" type="search" name="q" maxlength="100"
+                 placeholder="Search posts, @people and #tags" autocomplete="off">
+          <button type="submit">Search</button>
+        </form>
+        <div id="search-people"></div>
+      </section>
+
+      <section id="bookmarks-head" class="card" hidden>
+        <a href="#/" class="muted">← Back to feed</a>
+        <h2>Bookmarks</h2>
+        <span class="muted">Posts you saved, newest first. Only you can see this list.</span>
       </section>
 
       <div id="post-back" hidden><a href="#/" class="muted">← Back to feed</a></div>
@@ -77,6 +101,36 @@
       <div id="notif-list"></div>
     </section>
 
+    <!-- ===== Messages: inbox ===== -->
+    <section id="inbox-view" hidden>
+      <h2 class="page-title">Messages</h2>
+      <form id="new-dm-form" class="card new-dm">
+        <input id="new-dm-input" name="username" placeholder="Start a chat: type a username" maxlength="21"
+               autocomplete="off" required>
+        <button type="submit">Open chat</button>
+      </form>
+      <p class="error" id="new-dm-error"></p>
+      <div id="inbox-list"></div>
+    </section>
+
+    <!-- ===== Messages: one conversation ===== -->
+    <section id="thread-view" class="card thread" hidden>
+      <div class="thread-head">
+        <a href="#/messages" class="icon-btn" title="All messages">←</a>
+        <a id="thread-who" class="thread-who"></a>
+      </div>
+      <div id="thread-scroll" class="thread-scroll">
+        <button id="thread-more" class="link wide-link" hidden>Load older messages</button>
+        <div id="thread-list"></div>
+        <p id="thread-empty" class="muted center" hidden>No messages yet. Say hi!</p>
+      </div>
+      <form id="dm-form" class="dm-form">
+        <textarea name="body" rows="1" placeholder="Write a message…" title="Enter to send, Shift+Enter for a new line"></textarea>
+        <button type="submit">Send</button>
+      </form>
+      <p class="error" id="dm-error"></p>
+    </section>
+
     <!-- ===== Settings ===== -->
     <section id="settings-view" hidden>
       <h2 class="page-title">Settings</h2>
@@ -99,6 +153,16 @@
           </div>
           <p class="msg" id="bio-msg"></p>
         </form>
+      </div>
+
+      <div class="card">
+        <h3>Appearance</h3>
+        <div class="segmented" id="theme-choice" role="radiogroup" aria-label="Theme">
+          <button type="button" data-theme="auto" role="radio">Auto</button>
+          <button type="button" data-theme="light" role="radio">Light</button>
+          <button type="button" data-theme="dark" role="radio">Dark</button>
+        </div>
+        <p class="muted">Auto follows your device's setting. Saved in this browser.</p>
       </div>
 
       <div class="card">
@@ -228,6 +292,7 @@
         <div class="actions">
           <button class="link like">♡ <span class="like-count">0</span></button>
           <button class="link toggle-replies">💬 <span class="reply-count">0</span></button>
+          <button class="link bookmark" title="Bookmark">☆ Save</button>
           <button class="link edit" hidden>Edit</button>
           <button class="link danger delete" hidden>Delete</button>
         </div>

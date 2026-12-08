@@ -18,6 +18,10 @@ Requires Python 3.8+.
 - Accounts, profiles with avatar and bio, follow / Following feed
 - Posts and replies with rich text (bold, italic, strike, code, links, quotes, lists), `@mentions` and `#hashtags`
 - Likes, notifications (likes, replies, mentions, follows), "new posts" banner
+- Search posts, people and hashtags (🔍); results stay newest first
+- Bookmarks: save posts to a private list (🔖)
+- Direct messages (💬): private one-to-one chats with unread badges, "Seen" receipts and live updates
+- Light / dark theme: Auto follows your device, or pick one (🌓 in the header, or Settings)
 - Edit and delete your own posts; change password; delete account
 - Drive: folders, text files, upload files or whole folders, rename, delete, download (folders as .zip)
 - Attach Drive files to posts and replies: media thumbnails with a viewer, other files as downloads
