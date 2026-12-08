@@ -41,6 +41,8 @@ MAX_JSON = 2 * MB
 MAX_POST_LEN = 2000
 MAX_REPLY_LEN = 1000
 MAX_BIO_LEN = 160
+MAX_MESSAGE_LEN = 2000
+MESSAGE_PAGE = 50
 MAX_ATTACHMENTS = 10
 PAGE_SIZE = 20
 SESSION_SECONDS = 30 * 24 * 3600
@@ -136,6 +138,18 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, post_id)
 );
+-- Direct messages: a conversation is every message between the same two people.
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body         TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    read_at      INTEGER,
+    CHECK (sender_id != recipient_id)
+);
+CREATE INDEX IF NOT EXISTS idx_msg_pair      ON messages(sender_id, recipient_id, id);
+CREATE INDEX IF NOT EXISTS idx_msg_unread    ON messages(recipient_id, read_at);
 CREATE INDEX IF NOT EXISTS idx_likes_post      ON likes(post_id);
 CREATE INDEX IF NOT EXISTS idx_replies_post    ON replies(post_id);
 CREATE INDEX IF NOT EXISTS idx_posts_user      ON posts(user_id, id);
@@ -1118,12 +1132,15 @@ def api_notifications(h):
 
 
 def api_unread_count(h):
+    """Unread notifications and unread direct messages, for the header badges."""
     user = h.current_user()
-    count = 0
+    count = messages = 0
     if user:
         count = h.db.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND read = 0",
                              (user["id"],)).fetchone()[0]
-    h.send_json({"count": count})
+        messages = h.db.execute("SELECT COUNT(*) FROM messages WHERE recipient_id = ? AND read_at IS NULL",
+                                (user["id"],)).fetchone()[0]
+    h.send_json({"count": count, "messages": messages})
 
 
 def api_mark_read(h):
@@ -1131,6 +1148,82 @@ def api_mark_read(h):
     with h.db:
         h.db.execute("UPDATE notifications SET read = 1 WHERE user_id = ? AND read = 0", (user["id"],))
     h.send_json({"ok": True})
+
+
+# ======================================================================
+# Direct messages
+# ======================================================================
+
+def message_dict(r, uid):
+    return {"id": r["id"], "body": r["body"], "created_at": r["created_at"],
+            "mine": r["sender_id"] == uid}
+
+
+def api_inbox(h):
+    """One row per conversation, the most recently active first."""
+    me = h.require_user()
+    rows = h.db.execute("""
+        WITH mine AS (
+            SELECT id, CASE WHEN sender_id = :me THEN recipient_id ELSE sender_id END AS other,
+                   recipient_id = :me AND read_at IS NULL AS unread
+            FROM messages WHERE sender_id = :me OR recipient_id = :me
+        ), convo AS (
+            SELECT other, MAX(id) AS last_id, SUM(unread) AS unread FROM mine GROUP BY other
+        )
+        SELECT c.other, c.unread, u.username, u.avatar,
+               m.id, m.body, m.created_at, m.sender_id
+        FROM convo c JOIN users u ON u.id = c.other JOIN messages m ON m.id = c.last_id
+        ORDER BY c.last_id DESC LIMIT 100""", {"me": me["id"]}).fetchall()
+    h.send_json({"conversations": [{
+        "username": r["username"], "avatar": avatar_url(r["avatar"]), "unread": r["unread"],
+        "last": {**message_dict(r, me["id"]), "body": r["body"][:140]},
+    } for r in rows]})
+
+
+def api_thread(h, username):
+    """Messages with one person. ?after=ID for newer ones (polling),
+    ?before=ID for an older page; otherwise the latest page. Oldest first."""
+    me = h.require_user()
+    other = find_user(h, username)
+    pair = "((sender_id = :me AND recipient_id = :them) OR (sender_id = :them AND recipient_id = :me))"
+    args = {"me": me["id"], "them": other["id"]}
+    after, before = h.int_param("after"), h.int_param("before")
+    has_more = False
+    if after:
+        rows = h.db.execute(f"SELECT * FROM messages WHERE {pair} AND id > :after ORDER BY id LIMIT 200",
+                            {**args, "after": after}).fetchall()
+    else:
+        rows = h.db.execute(f"SELECT * FROM messages WHERE {pair} AND id < :before "
+                            "ORDER BY id DESC LIMIT :n",
+                            {**args, "before": before or 2**62, "n": MESSAGE_PAGE + 1}).fetchall()
+        has_more = len(rows) > MESSAGE_PAGE
+        rows = rows[:MESSAGE_PAGE][::-1]
+    with h.db:   # opening the conversation reads everything they sent
+        h.db.execute("UPDATE messages SET read_at = ? WHERE sender_id = ? AND recipient_id = ? "
+                     "AND read_at IS NULL", (int(time.time()), other["id"], me["id"]))
+    seen = h.db.execute("SELECT MAX(id) FROM messages WHERE sender_id = ? AND recipient_id = ? "
+                        "AND read_at IS NOT NULL", (me["id"], other["id"])).fetchone()[0]
+    h.send_json({
+        "user": {"username": other["username"], "avatar": avatar_url(other["avatar"]),
+                 "is_me": other["id"] == me["id"]},
+        "messages": [message_dict(r, me["id"]) for r in rows],
+        "has_more": has_more, "seen_upto": seen or 0,
+    })
+
+
+def api_send_message(h, username):
+    me = h.require_user()
+    other = find_user(h, username)
+    if other["id"] == me["id"]:
+        raise ApiError(400, "You can't message yourself")
+    body = clean_text(h.read_json().get("body"), MAX_MESSAGE_LEN, "Messages")
+    if not body:
+        raise ApiError(400, "Write a message first")
+    with h.db:
+        msg_id = h.db.execute("INSERT INTO messages (sender_id, recipient_id, body, created_at) "
+                              "VALUES (?, ?, ?, ?)", (me["id"], other["id"], body, int(time.time()))).lastrowid
+    row = h.db.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+    h.send_json({"message": message_dict(row, me["id"])}, 201)
 
 
 # ======================================================================
@@ -1379,6 +1472,9 @@ ROUTES = [
     ("GET",    r"/api/notifications",               api_notifications),
     ("GET",    r"/api/notifications/unread",        api_unread_count),
     ("POST",   r"/api/notifications/read",          api_mark_read),
+    ("GET",    r"/api/messages",                    api_inbox),
+    ("GET",    r"/api/messages/(\w{1,20})",         api_thread),
+    ("POST",   r"/api/messages/(\w{1,20})",         api_send_message),
     ("GET",    r"/api/drive",                       api_drive_list),
     ("POST",   r"/api/drive/folders",               api_drive_new_folder),
     ("POST",   r"/api/drive/files",                 api_drive_new_file),

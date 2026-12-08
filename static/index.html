@@ -43,6 +43,7 @@
             <h2 id="profile-name"></h2>
             <span class="muted" id="profile-joined"></span>
           </div>
+          <a id="message-btn" class="button secondary" hidden>Message</a>
           <button id="follow-btn" hidden>Follow</button>
         </div>
         <p id="profile-bio" class="rich"></p>
@@ -98,6 +99,36 @@
     <section id="notifications-view" hidden>
       <h2 class="page-title">Notifications</h2>
       <div id="notif-list"></div>
+    </section>
+
+    <!-- ===== Messages: inbox ===== -->
+    <section id="inbox-view" hidden>
+      <h2 class="page-title">Messages</h2>
+      <form id="new-dm-form" class="card new-dm">
+        <input id="new-dm-input" name="username" placeholder="Start a chat: type a username" maxlength="21"
+               autocomplete="off" required>
+        <button type="submit">Open chat</button>
+      </form>
+      <p class="error" id="new-dm-error"></p>
+      <div id="inbox-list"></div>
+    </section>
+
+    <!-- ===== Messages: one conversation ===== -->
+    <section id="thread-view" class="card thread" hidden>
+      <div class="thread-head">
+        <a href="#/messages" class="icon-btn" title="All messages">←</a>
+        <a id="thread-who" class="thread-who"></a>
+      </div>
+      <div id="thread-scroll" class="thread-scroll">
+        <button id="thread-more" class="link wide-link" hidden>Load older messages</button>
+        <div id="thread-list"></div>
+        <p id="thread-empty" class="muted center" hidden>No messages yet. Say hi!</p>
+      </div>
+      <form id="dm-form" class="dm-form">
+        <textarea name="body" rows="1" placeholder="Write a message…" title="Enter to send, Shift+Enter for a new line"></textarea>
+        <button type="submit">Send</button>
+      </form>
+      <p class="error" id="dm-error"></p>
     </section>
 
     <!-- ===== Settings ===== -->
