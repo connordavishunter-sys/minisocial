@@ -844,6 +844,23 @@ function renderPost(post, { openReplies = false } = {}) {
     } catch (err) { alert(err.message); }
   };
 
+  // Bookmark
+  const saveBtn = $(".bookmark", node);
+  const setSaved = (saved) => {
+    saveBtn.classList.toggle("saved", saved);
+    saveBtn.textContent = saved ? "★ Saved" : "☆ Save";
+    saveBtn.title = saved ? "Remove from bookmarks" : "Bookmark";
+  };
+  setSaved(post.bookmarked);
+  saveBtn.hidden = !me;
+  saveBtn.onclick = async () => {
+    try {
+      const r = await api(`/api/posts/${post.id}/bookmark`, { method: "POST" });
+      post.bookmarked = r.bookmarked;
+      setSaved(r.bookmarked);
+    } catch (err) { alert(err.message); }
+  };
+
   // Edit
   const editSlot = $(".edit-slot", node);
   const editBtn = $(".edit", node);
@@ -926,7 +943,9 @@ function bumpStat(sel, n) {
 function feedQuery() {
   if (view.name === "user") return `user=${encodeURIComponent(view.user)}`;
   if (view.name === "tag") return `tag=${encodeURIComponent(view.tag)}`;
+  if (view.name === "search") return `q=${encodeURIComponent(view.q)}`;
   if (view.name === "following") return "feed=following";
+  if (view.name === "bookmarks") return "feed=bookmarks";
   return "";
 }
 
@@ -936,6 +955,8 @@ function showEmpty() {
     following: "Nothing here yet. Follow people to see their posts.",
     user: "No posts yet.",
     tag: "No posts with this hashtag yet.",
+    search: view.q ? "No posts match your search." : "Type something to search.",
+    bookmarks: "No bookmarks yet. Press ☆ Save on a post to keep it here.",
   }[view.name] || "No posts yet. Be the first!";
   empty.hidden = false;
 }
@@ -957,6 +978,12 @@ async function loadFeed(append = false) {
     }
     $("#more").hidden = true;
     $("#new-banner").hidden = true;
+    return;
+  }
+  if (view.name === "search" && !view.q) {
+    feed.replaceChildren();
+    $("#more").hidden = $("#new-banner").hidden = true;
+    showEmpty();
     return;
   }
   const params = new URLSearchParams(feedQuery());
@@ -999,7 +1026,8 @@ $("#composer").append(mainComposer);
 
 // ---- "new posts" banner & notification badge (polling) ----
 async function checkForNew() {
-  if (document.hidden || $("#feed-view").hidden || view.name === "post") return;
+  if (document.hidden || $("#feed-view").hidden || ["post", "bookmarks"].includes(view.name)) return;
+  if (view.name === "search" && !view.q) return;
   const params = new URLSearchParams(feedQuery());
   params.set("after", newestId);
   const token = loadToken;
@@ -1182,18 +1210,101 @@ $("#delete-form").addEventListener("submit", async (e) => {
 });
 
 // ======================================================================
+// Theme: auto (follow the device) | light | dark, saved in this browser
+// ======================================================================
+const THEME_ICON = { auto: "🌓", light: "☀️", dark: "🌙" };
+const NEXT_THEME = { auto: "light", light: "dark", dark: "auto" };
+
+function getTheme() {
+  try { return localStorage.getItem("theme") || "auto"; } catch { return "auto"; }
+}
+
+function setTheme(theme) {
+  try {
+    if (theme === "auto") localStorage.removeItem("theme"); else localStorage.setItem("theme", theme);
+  } catch { /* storage blocked: still applies for this visit */ }
+  if (theme === "auto") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  showTheme(theme);
+}
+
+function showTheme(theme = getTheme()) {
+  const btn = $("#theme-btn");
+  if (btn) {
+    btn.textContent = THEME_ICON[theme];
+    btn.title = `Theme: ${theme[0].toUpperCase() + theme.slice(1)} (click to change)`;
+  }
+  document.querySelectorAll("#theme-choice button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.theme === theme);
+    b.setAttribute("aria-checked", b.dataset.theme === theme);
+  });
+}
+
+document.querySelectorAll("#theme-choice button").forEach((b) => {
+  b.onclick = () => setTheme(b.dataset.theme);
+});
+window.addEventListener("storage", (e) => {   // another tab changed it
+  if (e.key === "theme") setTheme(getTheme());
+});
+
+// ======================================================================
+// Search: people and hashtags on top, matching posts in the feed below
+// ======================================================================
+$("#search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = $("#search-input").value.trim();
+  location.hash = q ? `#/search/${encodeURIComponent(q)}` : "#/search";
+});
+
+async function loadSearchPeople(q) {
+  const box = $("#search-people");
+  box.replaceChildren();
+  if (!q) return;
+  try {
+    const { users, tags } = await api(`/api/search?${new URLSearchParams({ q })}`);
+    if (view.name !== "search" || view.q !== q) return;   // a newer search started
+    if (users.length) {
+      box.append(el("h3", null, "People"));
+      for (const u of users) {
+        const a = el("a", "person", avatar(u.username, u.avatar, 36),
+          el("div", "grow", el("strong", null, "@" + u.username),
+            el("div", "muted bio", u.bio || `${u.followers} follower${u.followers === 1 ? "" : "s"}`)));
+        a.href = profileLink(u.username);
+        box.append(a);
+      }
+    }
+    if (tags.length) {
+      box.append(el("h3", null, "Hashtags"));
+      const chips = el("div", "tag-chips");
+      for (const t of tags) {
+        const a = el("a", "tag-chip", "#" + t.tag, " ", el("span", "muted", String(t.count)));
+        a.href = `#/tag/${t.tag}`;
+        chips.append(a);
+      }
+      box.append(chips);
+    }
+    box.append(el("h3", null, "Posts"));
+  } catch { /* the posts below still show */ }
+}
+
+// ======================================================================
 // Header & auth
 // ======================================================================
 function renderUserbar() {
   const bar = $("#userbar");
   bar.replaceChildren();
-  if (!me) return;
   const link = (href, label, title) => {
     const a = el("a", "nav-link", label);
     a.href = href;
     a.title = title;
     return a;
   };
+  const themeBtn = el("button", "theme-btn");
+  themeBtn.id = "theme-btn";
+  themeBtn.onclick = () => setTheme(NEXT_THEME[getTheme()]);
+  bar.append(link("#/search", "🔍", "Search"), themeBtn);
+  showTheme();
+  if (!me) return;
   const bell = link("#/notifications", "🔔", "Notifications");
   const badge = el("span", "badge");
   badge.id = "notif-badge";
@@ -1208,7 +1319,7 @@ function renderUserbar() {
     location.hash = "#/";
     showView();
   };
-  bar.append(link("#/drive", "🗂️", "Drive"), bell, link("#/settings", "⚙️", "Settings"), prof, out);
+  bar.append(link("#/bookmarks", "🔖", "Bookmarks"), link("#/drive", "🗂️", "Drive"), bell, link("#/settings", "⚙️", "Settings"), prof, out);
   checkNotifications();
 }
 
@@ -1233,6 +1344,7 @@ $("#auth-form").addEventListener("submit", async (e) => {
 
 // ======================================================================
 // Routing:  #/  #/following  #/u/name  #/tag/x  #/p/123
+//           #/search  #/search/words  #/bookmarks
 //           #/notifications  #/settings  #/drive  #/drive/123
 // ======================================================================
 function parseRoute() {
@@ -1241,14 +1353,19 @@ function parseRoute() {
   if ((m = h.match(/^u\/(\w{1,20})$/))) return { name: "user", user: m[1] };
   if ((m = h.match(/^tag\/(\w{1,50})$/))) return { name: "tag", tag: m[1].toLowerCase() };
   if ((m = h.match(/^p\/(\d+)$/))) return { name: "post", id: Number(m[1]) };
+  if ((m = h.match(/^search(?:\/(.*))?$/))) {
+    let q = "";
+    try { q = decodeURIComponent(m[1] || ""); } catch { /* bad link: empty search */ }
+    return { name: "search", q: q.trim() };
+  }
   if ((m = h.match(/^drive(?:\/(\d+))?$/))) return { name: "drive", folder: m[1] ? Number(m[1]) : null };
-  if (["following", "notifications", "settings"].includes(h)) return { name: h };
+  if (["following", "bookmarks", "notifications", "settings"].includes(h)) return { name: h };
   return { name: "all" };
 }
 
 function showView() {
   view = parseRoute();
-  const needsLogin = ["following", "notifications", "settings", "drive"].includes(view.name);
+  const needsLogin = ["following", "bookmarks", "notifications", "settings", "drive"].includes(view.name);
   $("#auth").hidden = !!me;
   for (const id of ["#feed-view", "#notifications-view", "#settings-view", "#drive-view"]) $(id).hidden = true;
   window.scrollTo(0, 0);
@@ -1278,11 +1395,18 @@ function showView() {
     $("#feed-view").hidden = false;
     $("#tabs").hidden = !me || !["all", "following"].includes(view.name);
     document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.view === view.name));
-    $("#composer").hidden = !me || view.name === "tag" || view.name === "post" || (onProfile && !ownProfile);
+    $("#composer").hidden = !me || ["tag", "post", "search", "bookmarks"].includes(view.name) || (onProfile && !ownProfile);
     $("#profile").hidden = !onProfile;
     if (onProfile) loadProfile(view.user);
     $("#tag-head").hidden = view.name !== "tag";
     if (view.name === "tag") $("#tag-name").textContent = "#" + view.tag;
+    $("#search-head").hidden = view.name !== "search";
+    if (view.name === "search") {
+      $("#search-input").value = view.q;
+      if (!view.q) setTimeout(() => $("#search-input").focus());
+      loadSearchPeople(view.q);
+    }
+    $("#bookmarks-head").hidden = view.name !== "bookmarks";
     $("#post-back").hidden = view.name !== "post";
     $("#feed-head").hidden = view.name === "post";
     loadFeed();

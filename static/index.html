@@ -5,6 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MiniSocial</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script>
+    // Apply the saved theme before the page draws, so it never flashes the wrong colours.
+    try {
+      const t = localStorage.getItem("theme");
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
 </head>
 <body>
   <header>
@@ -50,6 +57,22 @@
         <a href="#/" class="muted">← Back to feed</a>
         <h2 id="tag-name"></h2>
         <span class="muted">Posts with this hashtag, newest first</span>
+      </section>
+
+      <section id="search-head" class="card" hidden>
+        <a href="#/" class="muted">← Back to feed</a>
+        <form id="search-form" class="search-form">
+          <input id="search-input" type="search" name="q" maxlength="100"
+                 placeholder="Search posts, @people and #tags" autocomplete="off">
+          <button type="submit">Search</button>
+        </form>
+        <div id="search-people"></div>
+      </section>
+
+      <section id="bookmarks-head" class="card" hidden>
+        <a href="#/" class="muted">← Back to feed</a>
+        <h2>Bookmarks</h2>
+        <span class="muted">Posts you saved, newest first. Only you can see this list.</span>
       </section>
 
       <div id="post-back" hidden><a href="#/" class="muted">← Back to feed</a></div>
@@ -99,6 +122,16 @@
           </div>
           <p class="msg" id="bio-msg"></p>
         </form>
+      </div>
+
+      <div class="card">
+        <h3>Appearance</h3>
+        <div class="segmented" id="theme-choice" role="radiogroup" aria-label="Theme">
+          <button type="button" data-theme="auto" role="radio">Auto</button>
+          <button type="button" data-theme="light" role="radio">Light</button>
+          <button type="button" data-theme="dark" role="radio">Dark</button>
+        </div>
+        <p class="muted">Auto follows your device's setting. Saved in this browser.</p>
       </div>
 
       <div class="card">
@@ -228,6 +261,7 @@
         <div class="actions">
           <button class="link like">♡ <span class="like-count">0</span></button>
           <button class="link toggle-replies">💬 <span class="reply-count">0</span></button>
+          <button class="link bookmark" title="Bookmark">☆ Save</button>
           <button class="link edit" hidden>Edit</button>
           <button class="link danger delete" hidden>Delete</button>
         </div>

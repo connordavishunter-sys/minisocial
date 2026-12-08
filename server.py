@@ -130,6 +130,12 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at INTEGER NOT NULL,
     read       INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS bookmarks (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id    INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, post_id)
+);
 CREATE INDEX IF NOT EXISTS idx_likes_post      ON likes(post_id);
 CREATE INDEX IF NOT EXISTS idx_replies_post    ON replies(post_id);
 CREATE INDEX IF NOT EXISTS idx_posts_user      ON posts(user_id, id);
@@ -737,14 +743,25 @@ def attachments_for(db, column, ids):
     return out
 
 
+def bookmarked_ids(db, uid, ids):
+    if not uid or not ids:
+        return set()
+    marks = ",".join("?" * len(ids))
+    return {r[0] for r in db.execute(
+        f"SELECT post_id FROM bookmarks WHERE user_id = ? AND post_id IN ({marks})", (uid, *ids))}
+
+
 def posts_json(db, rows, uid):
-    atts = attachments_for(db, "post_id", [r["id"] for r in rows])
+    ids = [r["id"] for r in rows]
+    atts = attachments_for(db, "post_id", ids)
+    saved = bookmarked_ids(db, uid, ids)
     return [{
         "id": r["id"], "body": r["body"], "created_at": r["created_at"],
         "edited_at": r["edited_at"], "author": r["username"],
         "avatar": avatar_url(r["avatar"]), "mine": r["user_id"] == uid,
         "like_count": r["like_count"], "reply_count": r["reply_count"],
-        "liked": bool(r["liked"]), "attachments": atts[r["id"]],
+        "liked": bool(r["liked"]), "bookmarked": r["id"] in saved,
+        "attachments": atts[r["id"]],
     } for r in rows]
 
 
@@ -758,19 +775,38 @@ def find_user(h, username):
 
 def feed_filter(h, uid):
     """Which posts a feed shows. Order is always newest first, never ranked.
-    ?user=NAME | ?tag=TAG | ?feed=following | (everyone)"""
+    ?user=NAME | ?tag=TAG | ?q=WORDS | ?feed=following | ?feed=bookmarks | (everyone)"""
     username = h.query.get("user", [""])[0]
     if username:
         return "p.user_id = ?", [find_user(h, username)["id"]]
     tag = h.query.get("tag", [""])[0]
     if tag:
         return "p.id IN (SELECT post_id FROM post_tags WHERE tag = ?)", [tag.lower()]
-    if h.query.get("feed", ["all"])[0] == "following":
+    words = search_words(h)
+    if words:
+        # every word must appear in the post or be the author's name
+        return " AND ".join(["(p.body LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\')"] * len(words)), \
+            [p for w in words for p in (w, w)]
+    feed = h.query.get("feed", ["all"])[0]
+    if feed == "bookmarks":
+        if not uid:
+            raise ApiError(401, "Please log in")
+        return "p.id IN (SELECT post_id FROM bookmarks WHERE user_id = ?)", [uid]
+    if feed == "following":
         if not uid:
             raise ApiError(401, "Please log in")
         return ("(p.user_id = ? OR p.user_id IN "
                 "(SELECT followee_id FROM follows WHERE follower_id = ?))"), [uid, uid]
     return "1", []
+
+
+def like_pattern(word):
+    return "%" + re.sub(r"([\\%_])", r"\\\1", word) + "%"
+
+
+def search_words(h):
+    q = h.query.get("q", [""])[0].strip()[:100]
+    return [like_pattern(w) for w in q.split()[:8]]
 
 
 def api_list_posts(h):
@@ -786,7 +822,8 @@ def api_list_posts(h):
 
 def api_count_new(h):
     where, params = feed_filter(h, h.uid())
-    count = h.db.execute(f"SELECT COUNT(*) FROM posts p WHERE {where} AND p.id > ?",
+    count = h.db.execute(f"SELECT COUNT(*) FROM posts p JOIN users u ON u.id = p.user_id "
+                         f"WHERE {where} AND p.id > ?",
                          (*params, h.int_param("after"))).fetchone()[0]
     h.send_json({"count": count})
 
@@ -903,6 +940,20 @@ def api_toggle_like(h, post_id):
     h.send_json({"liked": liked, "like_count": count})
 
 
+def api_toggle_bookmark(h, post_id):
+    user = h.require_user()
+    post = h.db.execute("SELECT id FROM posts WHERE id = ?", (int(post_id),)).fetchone()
+    if not post:
+        raise ApiError(404, "Post not found")
+    with h.db:
+        saved = h.db.execute("DELETE FROM bookmarks WHERE user_id = ? AND post_id = ?",
+                             (user["id"], post["id"])).rowcount == 0
+        if saved:
+            h.db.execute("INSERT INTO bookmarks (user_id, post_id, created_at) VALUES (?, ?, ?)",
+                         (user["id"], post["id"], int(time.time())))
+    h.send_json({"bookmarked": saved})
+
+
 def replies_json(db, rows, uid):
     atts = attachments_for(db, "reply_id", [r["id"] for r in rows])
     return [{"id": r["id"], "body": r["body"], "created_at": r["created_at"],
@@ -1008,6 +1059,29 @@ def api_profile(h, username):
         "following_count": one("SELECT COUNT(*) FROM follows WHERE follower_id = ?"),
         "is_me": user["id"] == uid, "followed_by_me": following,
     }})
+
+
+def api_search_people(h):
+    """People and hashtags matching ?q= (posts come from /api/posts?q=)."""
+    q = h.query.get("q", [""])[0].strip().lstrip("@#")[:50]
+    if not q:
+        return h.send_json({"users": [], "tags": []})
+    pat = like_pattern(q.split()[0])
+    users = h.db.execute("""
+        SELECT u.username, u.bio, u.avatar,
+               (SELECT COUNT(*) FROM follows f WHERE f.followee_id = u.id) AS followers
+        FROM users u WHERE u.username LIKE ? ESCAPE '\\'
+        ORDER BY (u.username = ? COLLATE NOCASE) DESC, followers DESC, u.username LIMIT 8""",
+        (pat, q)).fetchall()
+    tags = h.db.execute("""
+        SELECT tag, COUNT(*) AS n FROM post_tags WHERE tag LIKE ? ESCAPE '\\'
+        GROUP BY tag ORDER BY (tag = lower(?)) DESC, n DESC, tag LIMIT 10""",
+        (pat.lower(), q)).fetchall()
+    h.send_json({
+        "users": [{"username": r["username"], "bio": r["bio"], "avatar": avatar_url(r["avatar"]),
+                   "followers": r["followers"]} for r in users],
+        "tags": [{"tag": r["tag"], "count": r["n"]} for r in tags],
+    })
 
 
 def api_toggle_follow(h, username):
@@ -1293,11 +1367,13 @@ ROUTES = [
     ("PATCH",  r"/api/posts/(\d+)",                 api_edit_post),
     ("DELETE", r"/api/posts/(\d+)",                 api_delete_post),
     ("POST",   r"/api/posts/(\d+)/like",            api_toggle_like),
+    ("POST",   r"/api/posts/(\d+)/bookmark",        api_toggle_bookmark),
     ("GET",    r"/api/posts/(\d+)/replies",         api_list_replies),
     ("POST",   r"/api/posts/(\d+)/replies",         api_create_reply),
     ("DELETE", r"/api/replies/(\d+)",               api_delete_reply),
     ("DELETE", r"/api/attachments/(\d+)",           api_delete_attachment),
     ("GET",    r"/media/(\d+)/[^/]+",               api_media),
+    ("GET",    r"/api/search",                      api_search_people),
     ("GET",    r"/api/users/(\w{1,20})",            api_profile),
     ("POST",   r"/api/users/(\w{1,20})/follow",     api_toggle_follow),
     ("GET",    r"/api/notifications",               api_notifications),

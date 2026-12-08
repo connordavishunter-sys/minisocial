@@ -8,9 +8,13 @@
   --accent: #2563eb;
   --danger: #dc2626;
   --like: #e11d48;
+  color-scheme: light;
 }
+/* Dark colours: used when the device prefers dark (unless the user picked Light),
+   or when the user picked Dark. The theme choice sets data-theme on <html>. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme=light]) {
+    color-scheme: dark;
     --bg: #0c0a09;
     --card: #1c1917;
     --text: #f5f5f4;
@@ -21,6 +25,18 @@
     --danger: #f87171;
     --like: #fb7185;
   }
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --bg: #0c0a09;
+  --card: #1c1917;
+  --text: #f5f5f4;
+  --muted: #a8a29e;
+  --border: #292524;
+  --soft: #262321;
+  --accent: #60a5fa;
+  --danger: #f87171;
+  --like: #fb7185;
 }
 
 * { box-sizing: border-box; }
@@ -151,7 +167,29 @@ button.wide { width: 100%; margin: 4px 0 24px; }
 .stats { display: flex; gap: 16px; margin-top: 10px; }
 .stats strong { color: var(--text); }
 #follow-btn.following { background: transparent; color: var(--text); border-color: var(--border); }
-#tag-head h2 { margin: 8px 0 0; }
+#tag-head h2, #bookmarks-head h2 { margin: 8px 0 0; }
+.bookmark.saved { color: var(--accent); }
+
+/* ---------- search ---------- */
+.search-form { display: flex; gap: 8px; margin-top: 10px; }
+.search-form input { margin: 0; flex: 1; }
+#search-people:empty { display: none; }
+#search-people { margin-top: 12px; }
+#search-people h3 { font-size: 13px; color: var(--muted); font-weight: 600; margin: 10px 0 4px; }
+.person { display: flex; align-items: center; gap: 10px; padding: 6px; border-radius: 8px; }
+.person:hover { background: var(--soft); text-decoration: none; }
+.person .bio { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag-chip { padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; font-size: 14px; color: var(--accent); }
+.tag-chip:hover { background: var(--soft); text-decoration: none; }
+
+/* ---------- theme choice ---------- */
+.segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; padding: 2px; margin-bottom: 6px; }
+.segmented button { background: none; color: var(--muted); padding: 4px 14px; }
+.segmented button:hover { color: var(--text); }
+.segmented button.active { background: var(--accent); color: #fff; }
+#userbar .theme-btn { background: none; border: 0; padding: 6px 8px; border-radius: 8px; font-size: 18px; line-height: 1; }
+#userbar .theme-btn:hover { background: var(--soft); }
 
 /* ---------- posts ---------- */
 .post { display: flex; gap: 12px; }
