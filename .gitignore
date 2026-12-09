@@ -4,3 +4,4 @@ social.db-*
 uploads/
 __pycache__/
 *.pyc
+backups/

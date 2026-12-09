@@ -5,7 +5,8 @@ const POLL_MS = 30_000;          // how often to check for new posts / notificat
 const DM_POLL_MS = 4_000;        // how often an open conversation checks for new messages
 const MAX_POST = 2000, MAX_REPLY = 1000, MAX_BIO = 160, MAX_ATTACH = 10, MAX_MESSAGE = 2000;
 
-let me = null;                   // { id, username, bio, avatar } or null
+let me = null;                   // { id, username, bio, avatar, is_admin } or null
+let siteConfig = { signup_mode: "invite", first_user: false };
 let view = { name: "all" };
 let nextBefore = null;           // cursor for "load older posts"
 let newestId = 0;                // newest post shown, for the "new posts" banner
@@ -759,6 +760,16 @@ document.addEventListener("keydown", (e) => {
 // ======================================================================
 // Posts and replies
 // ======================================================================
+async function report(kind, target, what) {
+  const reason = prompt(`Report this ${what} to the site admin?\n\nThe admin will see a copy of it. ` +
+    "Optionally say what's wrong:", "");
+  if (reason === null) return;
+  try {
+    await api("/api/reports", { method: "POST", json: { kind, target, reason } });
+    alert("Thanks. An admin will look at it.");
+  } catch (err) { alert(err.message); }
+}
+
 function removeAttachmentFrom(owner, redraw) {
   return async (a) => {
     if (!confirm(`Remove "${a.name}"?`)) return;
@@ -784,18 +795,25 @@ function renderReply(r, onDeleted) {
   drawAtt();
   main.append(slot);
   const li = el("li", null, avatarLink(r.author, r.avatar, 30), main);
-  if (r.mine) {
+  const acts = el("div", "actions");
+  if (me && !r.mine) {
+    const rep = el("button", "link danger", "⚑ Report");
+    rep.onclick = () => report("reply", r.id, "reply");
+    acts.append(rep);
+  }
+  if (r.mine || me?.is_admin) {
     const del = el("button", "link danger", "Delete");
     del.onclick = async () => {
-      if (!confirm("Delete this reply?")) return;
+      if (!confirm(r.mine ? "Delete this reply?" : `Delete @${r.author}'s reply as admin?`)) return;
       try {
         await api(`/api/replies/${r.id}`, { method: "DELETE" });
         li.remove();
         onDeleted();
       } catch (err) { alert(err.message); }
     };
-    main.append(el("div", "actions", del));
+    acts.append(del);
   }
+  if (acts.children.length) main.append(acts);
   return li;
 }
 
@@ -884,10 +902,14 @@ function renderPost(post, { openReplies = false } = {}) {
   };
 
   // Delete
+  const reportBtn = $(".report", node);
+  reportBtn.hidden = !me || post.mine;
+  reportBtn.onclick = () => report("post", post.id, "post");
+
   const delBtn = $(".delete", node);
-  delBtn.hidden = !post.mine;
+  delBtn.hidden = !post.mine && !me?.is_admin;
   delBtn.onclick = async () => {
-    if (!confirm("Delete this post?")) return;
+    if (!confirm(post.mine ? "Delete this post?" : `Delete @${post.author}'s post as admin?`)) return;
     try {
       await api(`/api/posts/${post.id}`, { method: "DELETE" });
       if (view.name === "post") { location.hash = "#/"; return; }
@@ -1051,9 +1073,12 @@ function setBadge(n, id = "#notif-badge") {
 async function checkNotifications() {
   if (!me || document.hidden) return;
   try {
-    const { count, messages } = await api("/api/notifications/unread");
+    const { count, messages, reports } = await api("/api/notifications/unread");
     setBadge(count);
     setBadge(messages, "#dm-badge");
+    setBadge(reports || 0, "#admin-badge");
+    const rc = $("#admin-report-count");
+    if (rc) rc.textContent = reports ? String(reports) : "";
     if (view.name === "inbox" && messages !== lastInboxUnread) loadInbox(false);
     lastInboxUnread = messages;
   } catch { /* try again later */ }
@@ -1078,14 +1103,17 @@ async function loadProfile(username) {
     $("#stat-followers").textContent = user.follower_count;
     $("#stat-following").textContent = user.following_count;
 
-    const blocked = user.blocked_by_me || user.blocks_me;
+    const blocked = user.blocked_by_me || user.blocks_me || user.suspended;
     const notice = $("#profile-notice");
-    notice.textContent = user.blocked_by_me
+    notice.textContent = user.suspended ? `@${user.username}'s account has been suspended by an admin.`
+      : user.blocked_by_me
       ? `You blocked @${user.username}. Neither of you can see the other's posts or send messages.`
       : user.blocks_me ? `@${user.username} has blocked you.`
       : user.muted_by_me ? `You muted @${user.username}. Their posts stay out of your feeds, and their notifications and messages are silent. They aren't told.`
       : "";
-    notice.hidden = !me || !notice.textContent;
+    notice.hidden = !notice.textContent || (!me && !user.suspended);
+    $("#profile-name").append(...(user.is_admin ? [el("span", "pill admin", "admin")] : []));
+    $("#report-user-btn").onclick = () => report("user", user.username, "account");
     $("#profile-actions").hidden = !me || user.is_me;
     const muteBtn = $("#mute-btn"), blockBtn = $("#block-btn");
     muteBtn.textContent = user.muted_by_me ? "🔊 Unmute" : "🔇 Mute";
@@ -1334,6 +1362,13 @@ function drawThread(mode) {
     if (d !== day) { list.append(el("div", "dm-day", d)); day = d; }
     let when = clock(m.created_at);
     if (m === lastMine && m.id <= dm.seenUpto) when += " · Seen";
+    const whenEl = el("div", "when", when);
+    if (!m.mine) {
+      const rep = el("button", "link", "Report");
+      rep.title = "Report this message to the site admin";
+      rep.onclick = () => report("message", m.id, "message");
+      whenEl.append(" ·", rep);
+    }
     const row = el("div", "dm" + (m.mine ? " mine" : ""));
     if (m.body) {
       const bubble = el("div", "bubble rich", renderRich(m.body));
@@ -1341,7 +1376,7 @@ function drawThread(mode) {
       row.append(bubble);
     }
     if (m.attachments?.length) row.append(el("div", "dm-files", renderAttachments(m.attachments, null)));
-    row.append(el("div", "when", when));
+    row.append(whenEl);
     list.append(row);
   }
   $("#thread-empty").hidden = dm.messages.length > 0;
@@ -1470,6 +1505,225 @@ $("#dm-form").addEventListener("submit", async (e) => {
 });
 
 // ======================================================================
+// Admin: reports, users, invites, site settings and backups
+// ======================================================================
+const adminState = { reportStatus: "open", userQuery: "" };
+const when = (t) => new Date(t * 1000).toLocaleString(undefined,
+  { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+const userLink = (name) => {
+  if (!name) return el("span", "muted", "(deleted account)");
+  const a = el("a", null, "@" + name);
+  a.href = profileLink(name);
+  return a;
+};
+const btn = (label, cls, onclick) => {
+  const b = el("button", cls, label);
+  b.type = "button";
+  b.onclick = async () => {
+    b.disabled = true;
+    try { await onclick(); } catch (err) { alert(err.message); }
+    b.disabled = false;
+  };
+  return b;
+};
+
+function loadAdmin(tab) {
+  document.querySelectorAll("#admin-tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
+  const body = $("#admin-body");
+  if (!me.is_admin) return body.replaceChildren(el("p", "error", "Only admins can see this page."));
+  body.replaceChildren(el("p", "muted center", "Loading…"));
+  ({ reports: adminReports, users: adminUsers, invites: adminInvites, site: adminSite })[tab](body)
+    .catch((err) => body.replaceChildren(el("p", "error", err.message)));
+}
+
+async function adminReports(body) {
+  const status = adminState.reportStatus;
+  const { reports } = await api(`/api/admin/reports?status=${status}`);
+  const tabs = el("div", "subtabs");
+  for (const [key, label] of [["open", "Open"], ["resolved", "Resolved"]]) {
+    tabs.append(btn(label, "secondary small" + (key === status ? " active" : ""), () => {
+      adminState.reportStatus = key;
+      return adminReports(body);
+    }));
+  }
+  body.replaceChildren(tabs);
+  if (!reports.length) body.append(el("p", "muted center", status === "open" ? "No open reports. 🎉" : "Nothing resolved yet."));
+  const what = { post: "Post", reply: "Reply", message: "Direct message", user: "Account" };
+  for (const r of reports) {
+    const head = el("div", "head", el("strong", null, what[r.kind]), " by ", userLink(r.target_user),
+      r.target_suspended ? el("span", "pill bad", "suspended") : null,
+      el("span", "muted", ` · reported by `), userLink(r.reporter), el("span", "muted", ` · ${when(r.created_at)}`));
+    const card = el("div", "card report-card", head);
+    if (r.reason) card.append(el("p", "reason", "“" + r.reason + "”"));
+    card.append(el("div", "snapshot", r.snapshot));
+    if (!r.exists) card.append(el("p", "muted", r.kind === "user" ? "This account no longer exists." : "This has already been deleted."));
+    if (r.kind === "post" && r.exists) {
+      const open = el("a", "muted", "Open post →");
+      open.href = `#/p/${r.target_id}`;
+      card.append(open);
+    }
+    if (status === "open") {
+      const act = (action) => async () => {
+        if (action !== "dismiss" && !confirm(`${action === "delete" ? "Delete this" : action === "suspend" ? "Suspend @" + r.target_user : "Delete this and suspend @" + r.target_user}?`)) return;
+        await api(`/api/admin/reports/${r.id}`, { method: "POST", json: { action } });
+        checkNotifications();
+        await adminReports(body);
+      };
+      const acts = el("div", "admin-actions");
+      if (r.exists && r.kind !== "user") acts.append(btn("🗑 Delete it", "danger-btn small", act("delete")));
+      if (r.target_user && !r.target_suspended) acts.append(btn(`Suspend @${r.target_user}`, "danger-btn small", act("suspend")));
+      if (r.exists && r.kind !== "user" && r.target_user && !r.target_suspended) {
+        acts.append(btn("Delete + suspend", "danger-btn small", act("delete+suspend")));
+      }
+      acts.append(btn("Dismiss (no action)", "secondary small", act("dismiss")));
+      card.append(acts);
+    } else {
+      card.append(el("p", "muted", `${r.resolution} by @${r.resolver || "?"} · ${when(r.resolved_at)}`));
+    }
+    body.append(card);
+  }
+}
+
+async function adminUsers(body) {
+  const { users } = await api(`/api/admin/users?${new URLSearchParams({ q: adminState.userQuery })}`);
+  const search = el("input");
+  Object.assign(search, { type: "search", placeholder: "Find a user", value: adminState.userQuery });
+  let t;
+  search.oninput = () => {
+    clearTimeout(t);
+    t = setTimeout(() => { adminState.userQuery = search.value.trim(); adminUsers(body).then(() => $("#admin-body input").focus()); }, 300);
+  };
+  const card = el("div", "card", search);
+  for (const u of users) {
+    const isMe = u.username.toLowerCase() === me.username.toLowerCase();
+    const info = el("div", "grow", userLink(u.username),
+      u.is_admin ? el("span", "pill admin", "admin") : null,
+      u.suspended ? el("span", "pill bad", "suspended") : null,
+      el("div", "muted", `Joined ${new Date(u.joined * 1000).toLocaleDateString()} · ${u.posts} posts` +
+        (u.invited_by ? ` · invited by @${u.invited_by}` : "") + (u.reports ? ` · reported ${u.reports}×` : "")));
+    const btns = el("div", "btns");
+    const patch = (json, question) => async () => {
+      if (question && !confirm(question)) return;
+      await api(`/api/admin/users/${encodeURIComponent(u.username)}`, { method: "PATCH", json });
+      await adminUsers(body);
+    };
+    if (isMe) btns.append(el("span", "muted", "you"));
+    else {
+      if (!u.is_admin) {
+        btns.append(u.suspended
+          ? btn("Unsuspend", "secondary small", patch({ suspended: false }))
+          : btn("Suspend", "danger-btn small", patch({ suspended: true },
+              `Suspend @${u.username}? They're logged out, can't log back in, and their posts, replies and profile are hidden.`)));
+      }
+      if (!u.suspended) {
+        btns.append(u.is_admin
+          ? btn("Remove admin", "secondary small", patch({ admin: false }, `Remove @${u.username}'s admin role?`))
+          : btn("Make admin", "secondary small", patch({ admin: true },
+              `Make @${u.username} an admin? Admins can see reports, delete anything, suspend people and change site settings.`)));
+      }
+    }
+    card.append(el("div", "admin-user", avatar(u.username, u.avatar, 36), info, btns));
+  }
+  if (!users.length) card.append(el("p", "muted", "No users match."));
+  body.replaceChildren(card);
+}
+
+const inviteLink = (code) => `${location.origin}/#/join/${code}`;
+
+function copyButton(text) {
+  return btn("Copy link", "secondary small", async () => {
+    try { await navigator.clipboard.writeText(text); alert("Invite link copied."); }
+    catch { prompt("Copy this invite link:", text); }
+  });
+}
+
+async function adminInvites(body) {
+  const { invites } = await api("/api/admin/invites");
+  const form = el("form", "invite-form");
+  const field = (name, placeholder, type = "text") => {
+    const i = el("input");
+    Object.assign(i, { name, placeholder, type });
+    if (type === "number") i.min = 1;
+    return i;
+  };
+  form.append(field("max_uses", "Uses (1)", "number"), field("days", "Expires in days", "number"),
+    field("note", "Note, e.g. who it's for"), el("button", null, "Create invite"));
+  const fresh = el("div", "new-invite");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const f = form.elements;
+    try {
+      const { invite } = await api("/api/admin/invites", { method: "POST",
+        json: { max_uses: f.max_uses.value, days: f.days.value, note: f.note.value } });
+      await adminInvites(body);
+      const link = inviteLink(invite.code);
+      $(".new-invite", body).replaceChildren(el("p", "notice", "New invite: ", el("code", null, link), " ", copyButton(link)));
+    } catch (err) { alert(err.message); }
+  };
+  const card = el("div", "card", el("h3", null, "Create an invite"),
+    el("p", "muted", "Send the link to someone you want to join. Each use creates one account."), form, fresh);
+  const list = el("div", "card", el("h3", null, "Invites"));
+  for (const i of invites) {
+    const pill = el("span", "pill " + (i.status === "active" ? "ok" : "bad"), i.status);
+    const row = el("div", "invite-row", el("code", null, i.code), pill,
+      el("span", "muted", ` · used ${i.uses}/${i.max_uses}` + (i.expires_at ? ` · expires ${when(i.expires_at)}` : "") +
+        (i.note ? ` · ${i.note}` : "") + (i.created_by ? ` · by @${i.created_by}` : "")));
+    if (i.status === "active") {
+      row.append(" ", copyButton(inviteLink(i.code)), " ", btn("Revoke", "link danger", async () => {
+        if (!confirm("Revoke this invite? Nobody else can use it.")) return;
+        await api(`/api/admin/invites/${encodeURIComponent(i.code)}`, { method: "DELETE" });
+        await adminInvites(body);
+      }));
+    }
+    list.append(row);
+  }
+  if (!invites.length) list.append(el("p", "muted", "No invites yet."));
+  body.replaceChildren(card, list);
+}
+
+async function adminSite(body) {
+  const o = await api("/api/admin");
+  const stats = el("div", "stat-grid",
+    ...[["Accounts", o.users], ["Suspended", o.suspended], ["Posts", o.posts], ["Open reports", o.open_reports]]
+      .map(([label, n]) => el("div", null, el("strong", null, String(n)), el("span", "muted", label))));
+
+  const modes = el("div", "segmented");
+  const labels = { invite: "Invite only", open: "Anyone", closed: "Closed" };
+  for (const m of ["invite", "open", "closed"]) {
+    modes.append(btn(labels[m], m === o.signup_mode ? "active" : "", async () => {
+      await api("/api/admin/settings", { method: "PATCH", json: { signup_mode: m } });
+      siteConfig.signup_mode = m;
+      await adminSite(body);
+    }));
+  }
+  const signup = el("div", "card", el("h3", null, "Who can sign up"), modes,
+    el("p", "muted", { invite: "People need an invite link from the Invites tab.",
+      open: "Anyone who finds the site can make an account. Not recommended once it's on the internet.",
+      closed: "Nobody new can sign up. Existing members can still log in." }[o.signup_mode]));
+
+  const b = o.backup;
+  const backups = el("div", "card", el("h3", null, "Backups"),
+    el("p", null, b.last ? `Last backup: ${when(b.last)} (${b.count} kept)` : "No backups yet."),
+    el("p", "muted", b.every_hours > 0
+      ? `Automatic: every ${b.every_hours} hours, keeping the newest ${b.keep}.` : "Automatic backups are off (BACKUP_EVERY_HOURS=0)."),
+    el("p", "muted", "Saved to: ", el("code", null, b.dir)),
+    el("p", "muted", "Tip: set BACKUP_DIR to a USB drive or a synced folder so a backup survives losing the laptop. See HOSTING.md."),
+    btn("Back up now", "secondary", async () => {
+      await api("/api/admin/backup", { method: "POST" });
+      await adminSite(body);
+      alert("Backup saved.");
+    }));
+  const proxy = el("div", "card", el("h3", null, "Internet access"),
+    o.proxy_seen && !o.trust_proxy
+      ? el("p", "notice", "⚠️ Visitors are arriving through a tunnel, but TRUST_PROXY is off. Add TRUST_PROXY=1 " +
+          "(see HOSTING.md) so login limits work per visitor and cookies are marked secure.")
+      : el("p", "muted", o.trust_proxy
+        ? "TRUST_PROXY is on: visitor addresses and https come from your tunnel or proxy."
+        : "TRUST_PROXY is off, which is right when the site is only used on this machine or your home network. Turn it on when you run MiniSocial behind a tunnel (see HOSTING.md)."));
+  body.replaceChildren(el("div", "card", stats), signup, backups, proxy);
+}
+
+// ======================================================================
 // Theme: auto (follow the device) | light | dark, saved in this browser
 // ======================================================================
 const THEME_ICON = { auto: "🌓", light: "☀️", dark: "🌙" };
@@ -1583,8 +1837,27 @@ function renderUserbar() {
     location.hash = "#/";
     showView();
   };
-  bar.append(link("#/bookmarks", "🔖", "Bookmarks"), chats, link("#/drive", "🗂️", "Drive"), bell, link("#/settings", "⚙️", "Settings"), prof, out);
+  const admin = me.is_admin ? [withBadge(link("#/admin", "🛡️", "Admin"), "admin-badge")] : [];
+  bar.append(link("#/bookmarks", "🔖", "Bookmarks"), chats, link("#/drive", "🗂️", "Drive"), bell, ...admin, link("#/settings", "⚙️", "Settings"), prof, out);
   checkNotifications();
+}
+
+// The login box: explains how signing up works on this site.
+async function loadConfig() {
+  siteConfig = await api("/api/config").catch(() => siteConfig);
+  renderAuthNote();
+}
+
+function renderAuthNote() {
+  const { signup_mode: mode, first_user: first } = siteConfig;
+  const invite = $("#auth-form").elements.invite;
+  invite.hidden = first || mode !== "invite";
+  const note = $("#auth-note");
+  note.textContent = first ? "No accounts yet: the first person to sign up becomes the admin."
+    : mode === "invite" ? "New here? You need an invite code from the admin to sign up."
+    : mode === "closed" ? "Signups are closed right now. Existing members can log in." : "";
+  note.hidden = !note.textContent;
+  $("#auth-form [data-mode=signup]").hidden = !first && mode === "closed";
 }
 
 $("#auth-form").addEventListener("submit", async (e) => {
@@ -1592,14 +1865,19 @@ $("#auth-form").addEventListener("submit", async (e) => {
   const mode = e.submitter?.dataset.mode || "login";
   const f = e.target.elements;
   $("#auth-error").textContent = "";
+  if (mode === "signup" && !f.invite.hidden && !f.invite.value.trim()) {
+    f.invite.focus();
+    return ($("#auth-error").textContent = "Enter your invite code to sign up.");
+  }
   try {
     const data = await api(`/api/${mode}`, {
       method: "POST",
-      json: { username: f.username.value, password: f.password.value },
+      json: { username: f.username.value, password: f.password.value, invite: f.invite.value.trim() },
     });
     me = data.user;
     e.target.reset();
     renderUserbar();
+    if (location.hash.startsWith("#/join/")) location.hash = "#/";
     showView();
   } catch (err) {
     $("#auth-error").textContent = err.message;
@@ -1619,6 +1897,8 @@ function parseRoute() {
   if ((m = h.match(/^p\/(\d+)$/))) return { name: "post", id: Number(m[1]) };
   if ((m = h.match(/^messages\/(\w{1,20})$/))) return { name: "thread", user: m[1] };
   if (h === "messages") return { name: "inbox" };
+  if ((m = h.match(/^admin(?:\/(users|invites|site))?$/))) return { name: "admin", tab: m[1] || "reports" };
+  if ((m = h.match(/^join\/([\w-]{1,40})$/))) return { name: "join", code: m[1] };
   if ((m = h.match(/^search(?:\/(.*))?$/))) {
     let q = "";
     try { q = decodeURIComponent(m[1] || ""); } catch { /* bad link: empty search */ }
@@ -1631,15 +1911,27 @@ function parseRoute() {
 
 function showView() {
   view = parseRoute();
-  const needsLogin = ["following", "bookmarks", "notifications", "settings", "drive", "inbox", "thread"]
+  const needsLogin = ["following", "bookmarks", "notifications", "settings", "drive", "inbox", "thread", "admin"]
     .includes(view.name);
+  if (view.name === "join") {         // an invite link
+    if (me) { location.hash = "#/"; return; }
+    const f = $("#auth-form").elements;
+    f.invite.value = view.code;
+    f.invite.hidden = false;
+    $("#auth-note").textContent = "You've been invited! Pick a username and password, then press Sign up.";
+    $("#auth-note").hidden = false;
+    setTimeout(() => f.username.focus());
+  }
   $("#auth").hidden = !!me;
   for (const id of ["#feed-view", "#notifications-view", "#settings-view", "#drive-view", "#inbox-view",
-    "#thread-view"]) $(id).hidden = true;
+    "#thread-view", "#admin-view"]) $(id).hidden = true;
   window.scrollTo(0, 0);
-  if (needsLogin && !me) return;   // only the login form
+  if ((needsLogin || view.name === "join") && !me) return;   // only the login form
 
-  if (view.name === "inbox") {
+  if (view.name === "admin") {
+    $("#admin-view").hidden = false;
+    loadAdmin(view.tab);
+  } else if (view.name === "inbox") {
     $("#inbox-view").hidden = false;
     $("#new-dm-error").textContent = "";
     loadInbox();
@@ -1692,7 +1984,7 @@ window.addEventListener("hashchange", showView);
 
 // ---------- Start ----------
 (async () => {
-  const data = await api("/api/me").catch(() => ({ user: null }));
+  const [data] = await Promise.all([api("/api/me").catch(() => ({ user: null })), loadConfig()]);
   me = data.user;
   renderUserbar();
   showView();

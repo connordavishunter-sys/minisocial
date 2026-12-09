@@ -314,6 +314,35 @@ button.wide { width: 100%; margin: 4px 0 24px; }
 .dm-pending + .dm-form { border-top: 0; }
 .dm-attach { padding: 6px 4px; }
 
+/* ---------- reports and admin ---------- */
+.dm .when .link { font-size: 11px; padding: 0 4px; }
+.tab-count:empty { display: none; }
+.tab-count { background: var(--like); color: #fff; border-radius: 999px; font-size: 11px; padding: 0 6px; margin-left: 4px; }
+.pill { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px;
+        background: var(--soft); color: var(--muted); margin-left: 4px; vertical-align: middle; }
+.pill.admin { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.pill.bad { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.pill.ok { background: color-mix(in srgb, #16a34a 16%, transparent); color: #16a34a; }
+.subtabs { display: flex; gap: 6px; margin-bottom: 10px; }
+.subtabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.report-card .head { font-size: 14px; }
+.snapshot { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--soft); border-radius: 8px;
+            padding: 8px 10px; margin: 8px 0; font-size: 14px; max-height: 240px; overflow: auto; }
+.reason { margin: 6px 0 0; font-size: 14px; }
+.admin-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.admin-user { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); flex-wrap: wrap; }
+.admin-user .grow { min-width: 160px; }
+.admin-user .btns { display: flex; gap: 6px; }
+.invite-form { display: grid; grid-template-columns: 1fr 1fr 2fr auto; gap: 8px; align-items: center; }
+.invite-form input { margin: 0; }
+@media (max-width: 560px) { .invite-form { grid-template-columns: 1fr 1fr; } }
+.invite-row { padding: 8px 0; border-top: 1px solid var(--border); font-size: 14px; }
+.invite-row code { font-size: 13px; background: var(--soft); padding: 2px 6px; border-radius: 4px; overflow-wrap: anywhere; }
+.new-invite { margin-top: 10px; }
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
+.stat-grid div { background: var(--soft); border-radius: 10px; padding: 8px 10px; }
+.stat-grid strong { display: block; font-size: 20px; }
+
 /* ---------- settings ---------- */
 #settings-view .row { margin-bottom: 4px; }
 .danger-zone { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
@@ -354,8 +383,9 @@ button.wide { width: 100%; margin: 4px 0 24px; }
 /* Phones: the header icons get their own row so none are cut off. */
 @media (max-width: 520px) {
   header { flex-wrap: wrap; row-gap: 4px; padding: 8px 10px; }
-  #userbar { width: 100%; justify-content: space-between; gap: 0; }
-  #userbar .nav-link, #userbar .theme-btn { padding: 6px 6px; }
+  #userbar { width: 100%; justify-content: space-between; gap: 0; flex-wrap: wrap; row-gap: 4px; }
+  #userbar .nav-link, #userbar .theme-btn { padding: 6px 4px; font-size: 17px; }
+  #userbar button.small { padding: 3px 10px; }
   #new-banner { top: 100px; }
   .thread { height: calc(100vh - 140px); }
 }

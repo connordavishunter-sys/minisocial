@@ -25,6 +25,8 @@
       <form id="auth-form">
         <input name="username" placeholder="Username" autocomplete="username" required>
         <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+        <input name="invite" placeholder="Invite code (only needed to sign up)" autocomplete="off" hidden>
+        <p class="muted" id="auth-note" hidden></p>
         <div class="row">
           <button type="submit" data-mode="login">Log in</button>
           <button type="submit" data-mode="signup" class="secondary">Sign up</button>
@@ -56,6 +58,7 @@
         <div id="profile-actions" class="profile-actions" hidden>
           <button id="mute-btn" class="link" type="button">🔇 Mute</button>
           <button id="block-btn" class="link danger" type="button">🚫 Block</button>
+          <button id="report-user-btn" class="link danger" type="button">⚑ Report</button>
         </div>
       </section>
 
@@ -139,6 +142,18 @@
         <button type="submit">Send</button>
       </form>
       <p class="error" id="dm-error"></p>
+    </section>
+
+    <!-- ===== Admin ===== -->
+    <section id="admin-view" hidden>
+      <h2 class="page-title">Admin</h2>
+      <nav class="tabs" id="admin-tabs">
+        <a href="#/admin" data-tab="reports">Reports <span class="tab-count" id="admin-report-count"></span></a>
+        <a href="#/admin/users" data-tab="users">Users</a>
+        <a href="#/admin/invites" data-tab="invites">Invites</a>
+        <a href="#/admin/site" data-tab="site">Site</a>
+      </nav>
+      <div id="admin-body"></div>
     </section>
 
     <!-- ===== Settings ===== -->
@@ -312,6 +327,7 @@
           <button class="link bookmark" title="Bookmark">☆ Save</button>
           <button class="link edit" hidden>Edit</button>
           <button class="link danger delete" hidden>Delete</button>
+          <button class="link danger report" hidden title="Report this post to an admin">⚑ Report</button>
         </div>
         <div class="replies" hidden>
           <ul class="reply-list"></ul>

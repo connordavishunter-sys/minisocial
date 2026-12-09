@@ -11,6 +11,17 @@ python3 server.py
 
 Then open http://127.0.0.1:8000. Use `PORT=9000 python3 server.py` for another port.
 
+The first account you create becomes the admin. To put the site on the internet safely
+(tunnel, auto-start, backups), follow **[HOSTING.md](HOSTING.md)**.
+
+Other commands:
+
+```bash
+python3 server.py backup             # save a backup now
+python3 server.py invite             # print a new invite code
+python3 server.py make-admin NAME    # give someone the admin role
+```
+
 Requires Python 3.8+.
 
 ## Features
@@ -30,10 +41,18 @@ Requires Python 3.8+.
 - Drive: folders, text files, upload files or whole folders, rename, delete, download (folders as .zip)
 - Attach Drive files to posts and replies: media thumbnails with a viewer, other files as downloads
 
+### Running the site
+- Sign up by invite link (default), open to anyone, or closed. Set it in 🛡️ Admin
+- Admin page: handle reports, suspend or unsuspend accounts, grant admin, create and revoke invites
+- Members can report posts, replies, direct messages and accounts
+- Login protection: repeated wrong passwords pause logins per visitor and per username; signups are rate limited
+- Automatic backups (database, files and avatars) every 24 h, keeping 7. Set `BACKUP_DIR` to another disk
+
 ## Files
 
 - `server.py`: the whole backend
 - `static/`: `index.html`, `style.css`, `app.js`
-- `social.db` and `uploads/` are created on first run (not committed)
+- `HOSTING.md`: going online with Cloudflare Tunnel, auto-start, backups and restoring
+- `social.db`, `uploads/` and `backups/` are created when the site runs (not committed)
 
 Limits (file size, storage per user, post length) are set near the top of `server.py`.

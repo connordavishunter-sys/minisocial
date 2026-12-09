@@ -11,7 +11,10 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
+import shutil
 import tempfile
+import threading
 import time
 import traceback
 import zipfile
@@ -31,6 +34,19 @@ TMP_DIR = os.path.join(DATA_DIR, "tmp")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
 
+# ---- Running on the internet (see HOSTING.md) ------------------------------
+# Set TRUST_PROXY=1 only when a tunnel or reverse proxy on this machine forwards
+# visitors to MiniSocial: it then reads the visitor's real address (for login
+# limits) and https status (for secure cookies) from the headers the proxy adds.
+TRUST_PROXY = os.environ.get("TRUST_PROXY", "") == "1"
+
+# ---- Backups ----------------------------------------------------------------
+# Point BACKUP_DIR at another disk or a synced folder: a backup on the same disk
+# won't survive that disk failing or the laptop being lost.
+BACKUP_DIR = os.environ.get("BACKUP_DIR", os.path.join(BASE, "backups"))
+BACKUP_EVERY_HOURS = float(os.environ.get("BACKUP_EVERY_HOURS", "24"))   # 0 turns automatic backups off
+BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", "7"))                    # how many snapshots to keep
+
 # ---- Limits: change these freely ------------------------------------------
 MB = 1024 * 1024
 MAX_FILE = 200 * MB          # largest single file in a Drive
@@ -42,6 +58,11 @@ MAX_POST_LEN = 2000
 MAX_REPLY_LEN = 1000
 MAX_BIO_LEN = 160
 MAX_MESSAGE_LEN = 2000
+MAX_REPORT_LEN = 500
+# Login protection: failed attempts allowed per 15 minutes, per visitor and per username.
+LOGIN_FAILS_PER_IP = 10
+LOGIN_FAILS_PER_USER = 10
+SIGNUPS_PER_IP_PER_HOUR = 5
 MESSAGE_PAGE = 50
 MAX_ATTACHMENTS = 10
 PAGE_SIZE = 20
@@ -56,7 +77,10 @@ CREATE TABLE IF NOT EXISTS users (
     pw_hash    TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     bio        TEXT NOT NULL DEFAULT '',
-    avatar     TEXT
+    avatar     TEXT,
+    is_admin     INTEGER NOT NULL DEFAULT 0,
+    suspended_at INTEGER,                  -- set by an admin; the account can't log in
+    invited_by   INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
@@ -149,6 +173,36 @@ CREATE TABLE IF NOT EXISTS messages (
     read_at      INTEGER,
     CHECK (sender_id != recipient_id)
 );
+-- Site settings changed from the admin page (e.g. signup_mode).
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invites (
+    code       TEXT PRIMARY KEY,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    max_uses   INTEGER NOT NULL DEFAULT 1,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER,
+    note       TEXT NOT NULL DEFAULT '',
+    revoked    INTEGER NOT NULL DEFAULT 0
+);
+-- Reports keep a copy of what was reported, so admins see it even if it's edited or deleted.
+CREATE TABLE IF NOT EXISTS reports (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    reporter_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    kind           TEXT NOT NULL,            -- post | reply | message | user
+    target_id      INTEGER NOT NULL,         -- post, reply, message or user id
+    target_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    reason         TEXT NOT NULL DEFAULT '',
+    snapshot       TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL,
+    resolved_at    INTEGER,
+    resolved_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    resolution     TEXT                      -- dismissed | deleted | suspended | deleted+suspended
+);
+CREATE INDEX IF NOT EXISTS idx_reports_open ON reports(resolved_at, id);
 -- Block: neither person can see or reach the other. Mute: one-way and silent.
 CREATE TABLE IF NOT EXISTS blocks (
     blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -335,8 +389,23 @@ def init_db():
     # ---- upgrade databases made by earlier versions of the app ----
     if "bio" not in columns(conn, "users"):
         conn.execute("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''")
-    if "avatar" not in columns(conn, "users"):
+    user_cols = columns(conn, "users")
+    if "avatar" not in user_cols:
         conn.execute("ALTER TABLE users ADD COLUMN avatar TEXT")
+    if "is_admin" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+    if "suspended_at" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN suspended_at INTEGER")
+    if "invited_by" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN invited_by INTEGER REFERENCES users(id) ON DELETE SET NULL")
+    # A site needs an admin. On a new site that's whoever signs up first; on an
+    # existing site without one, it's the oldest account.
+    if not conn.execute("SELECT 1 FROM users WHERE is_admin = 1").fetchone():
+        first = conn.execute("SELECT id, username FROM users ORDER BY id LIMIT 1").fetchone()
+        if first:
+            conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (first["id"],))
+            print(f"@{first['username']} is now the admin "
+                  f"(change it with: python3 server.py make-admin USERNAME)")
     post_cols = columns(conn, "posts")
     if "edited_at" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN edited_at INTEGER")
@@ -386,6 +455,64 @@ def mentioned_ids(db, text, author_id):
     return ids
 
 
+# ---- site settings ----
+SIGNUP_MODES = ("open", "invite", "closed")
+
+
+def get_setting(db, key, default):
+    row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(db, key, value):
+    db.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+               "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+
+def signup_mode(db):
+    mode = get_setting(db, "signup_mode", "invite")   # invite-only unless an admin opens it
+    return mode if mode in SIGNUP_MODES else "invite"
+
+
+# ---- login protection ----
+class RateLimiter:
+    """Counts recent events per key in memory (a restart forgets them, which is fine)."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.events = {}
+
+    def wait_seconds(self, key, limit, window):
+        """0 if under the limit, else how long until the oldest event expires."""
+        now = time.time()
+        with self.lock:
+            recent = [t for t in self.events.get(key, []) if t > now - window]
+            if recent:
+                self.events[key] = recent
+            else:
+                self.events.pop(key, None)
+            return 0 if len(recent) < limit else int(recent[0] + window - now) + 1
+
+    def hit(self, key):
+        with self.lock:
+            self.events.setdefault(key, []).append(time.time())
+            if len(self.events) > 50_000:      # someone is spraying keys: start over
+                self.events.clear()
+
+    def clear(self, key):
+        with self.lock:
+            self.events.pop(key, None)
+
+
+limits = RateLimiter()
+proxy_seen = False      # set when tunnel traffic arrives without TRUST_PROXY (shown on the admin page)
+LOGIN_WINDOW = 15 * 60
+
+
+def too_many(seconds):
+    minutes = max(1, round(seconds / 60))
+    return ApiError(429, f"Too many attempts. Try again in {minutes} minute{'s' if minutes > 1 else ''}.")
+
+
 # ---- blocks and mutes ----
 def blocked_between(db, a, b):
     """True if either person has blocked the other."""
@@ -393,9 +520,16 @@ def blocked_between(db, a, b):
                       "OR (blocker_id = ? AND blocked_id = ?)", (a, b, b, a)).fetchone() is not None
 
 
+def is_suspended(db, user_id):
+    return db.execute("SELECT 1 FROM users WHERE id = ? AND suspended_at IS NOT NULL",
+                      (user_id,)).fetchone() is not None
+
+
 def ensure_can_interact(db, me_id, other_id):
     if me_id != other_id and blocked_between(db, me_id, other_id):
         raise ApiError(403, "You can't interact with this account")
+    if is_suspended(db, other_id):
+        raise ApiError(403, "This account is suspended")
 
 
 def not_blocked_sql(col):
@@ -608,6 +742,26 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- auth ----------------------------------------------------------
 
+    def client_ip(self):
+        """The visitor's address, or None when it's unknown: requests from this machine
+        without TRUST_PROXY could be the owner or every visitor of a tunnel at once,
+        so per-visitor limits must not lump them together."""
+        global proxy_seen
+        forwarded = (self.headers.get("CF-Connecting-IP")
+                     or self.headers.get("X-Forwarded-For", "").split(",")[0]).strip()
+        if TRUST_PROXY and forwarded:
+            return forwarded
+        ip = self.client_address[0]
+        if ip in ("127.0.0.1", "::1") or ip.startswith("127."):
+            if forwarded:
+                proxy_seen = True          # a tunnel is in use but TRUST_PROXY is off
+            return None
+        return ip
+
+    def cookie_attrs(self):
+        secure = TRUST_PROXY and self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+        return "; Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if secure else "")
+
     def session_token(self):
         jar = cookies.SimpleCookie(self.headers.get("Cookie", ""))
         return jar[COOKIE].value if COOKIE in jar else None
@@ -617,15 +771,21 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             return None
         return self.db.execute(
-            """SELECT u.id, u.username, u.bio, u.avatar, u.pw_hash
+            """SELECT u.id, u.username, u.bio, u.avatar, u.pw_hash, u.is_admin
                FROM sessions s JOIN users u ON u.id = s.user_id
-               WHERE s.token_hash = ? AND s.expires_at > ?""",
+               WHERE s.token_hash = ? AND s.expires_at > ? AND u.suspended_at IS NULL""",
             (token_hash(token), int(time.time()))).fetchone()
 
     def require_user(self):
         user = self.current_user()
         if not user:
             raise ApiError(401, "Please log in")
+        return user
+
+    def require_admin(self):
+        user = self.require_user()
+        if not user["is_admin"]:
+            raise ApiError(403, "Only admins can do that")
         return user
 
     def uid(self):
@@ -639,10 +799,10 @@ class Handler(BaseHTTPRequestHandler):
             self.db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
             self.db.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
                             (token_hash(token), user_id, now + SESSION_SECONDS))
-        user = self.db.execute("SELECT id, username, bio, avatar FROM users WHERE id = ?",
+        user = self.db.execute("SELECT id, username, bio, avatar, is_admin FROM users WHERE id = ?",
                                (user_id,)).fetchone()
         self.send_json({"user": me_dict(user)}, headers=[("Set-Cookie",
-            f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}")])
+            f"{COOKIE}={token}{self.cookie_attrs()}; Max-Age={SESSION_SECONDS}")])
 
     def int_param(self, name):
         try:
@@ -651,7 +811,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, f"Bad '{name}'")
 
 
-CLEAR_COOKIE = ("Set-Cookie", f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+CLEAR_COOKIE = ("Set-Cookie", f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")   # clearing needs no Secure
 
 
 # ======================================================================
@@ -660,7 +820,7 @@ CLEAR_COOKIE = ("Set-Cookie", f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-A
 
 def me_dict(user):
     return {"id": user["id"], "username": user["username"], "bio": user["bio"],
-            "avatar": avatar_url(user["avatar"])}
+            "avatar": avatar_url(user["avatar"]), "is_admin": bool(user["is_admin"])}
 
 
 def api_me(h):
@@ -668,29 +828,78 @@ def api_me(h):
     h.send_json({"user": me_dict(user) if user else None})
 
 
+def api_config(h):
+    """What the login screen needs to know."""
+    first = h.db.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
+    h.send_json({"signup_mode": signup_mode(h.db), "first_user": first})
+
+
 def api_signup(h):
     data = h.read_json()
     username = str(data.get("username", "")).strip()
     password = str(data.get("password", ""))
+    code = str(data.get("invite", "")).strip()
     if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", username):
         raise ApiError(400, "Username: 3-20 letters, numbers or _")
     if len(password) < 6:
         raise ApiError(400, "Password must be at least 6 characters")
+    ip = h.client_ip()
+    ip_key = ("signup", ip)
+    wait = ip and limits.wait_seconds(ip_key, SIGNUPS_PER_IP_PER_HOUR, 3600)
+    if wait:
+        raise too_many(wait)
+    pw_hash = hash_password(password)       # slow on purpose: do it outside the transaction
+    now = int(time.time())
     try:
         with h.db:
-            cur = h.db.execute("INSERT INTO users (username, pw_hash, created_at) VALUES (?, ?, ?)",
-                               (username, hash_password(password), int(time.time())))
+            h.db.execute("BEGIN IMMEDIATE")
+            first = h.db.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
+            mode, inviter = signup_mode(h.db), None
+            if not first and mode == "closed":
+                raise ApiError(403, "Signups are closed right now")
+            if not first and mode == "invite":
+                if not code:
+                    raise ApiError(403, "You need an invite code to sign up")
+                invite = h.db.execute(
+                    "SELECT created_by FROM invites WHERE code = ? AND revoked = 0 AND uses < max_uses "
+                    "AND (expires_at IS NULL OR expires_at > ?)", (code, now)).fetchone()
+                if not invite:
+                    if ip:
+                        limits.hit(ip_key)      # guessing codes counts against the limit
+                    raise ApiError(403, "That invite code isn't valid (it may be used up or expired)")
+                h.db.execute("UPDATE invites SET uses = uses + 1 WHERE code = ?", (code,))
+                inviter = invite["created_by"]
+            cur = h.db.execute("INSERT INTO users (username, pw_hash, created_at, is_admin, invited_by) "
+                               "VALUES (?, ?, ?, ?, ?)", (username, pw_hash, now, int(first), inviter))
     except sqlite3.IntegrityError:
         raise ApiError(409, "That username is taken")
+    if ip:
+        limits.hit(ip_key)
     h.start_session(cur.lastrowid)
+
+
+DUMMY_HASH = hash_password(secrets.token_hex(8))   # so unknown usernames take as long as real ones
 
 
 def api_login(h):
     data = h.read_json()
-    row = h.db.execute("SELECT id, pw_hash FROM users WHERE username = ?",
-                       (str(data.get("username", "")).strip(),)).fetchone()
-    if not row or not check_password(str(data.get("password", "")), row["pw_hash"]):
+    username = str(data.get("username", "")).strip()
+    ip = h.client_ip()
+    ip_key, user_key = ("login-ip", ip), ("login-user", username.lower())
+    wait = max(ip and limits.wait_seconds(ip_key, LOGIN_FAILS_PER_IP, LOGIN_WINDOW) or 0,
+               limits.wait_seconds(user_key, LOGIN_FAILS_PER_USER, LOGIN_WINDOW))
+    if wait:
+        raise too_many(wait)
+    row = h.db.execute("SELECT id, pw_hash, suspended_at FROM users WHERE username = ?",
+                       (username,)).fetchone()
+    if not check_password(str(data.get("password", "")), row["pw_hash"] if row else DUMMY_HASH) or not row:
+        if ip:
+            limits.hit(ip_key)
+        limits.hit(user_key)
         raise ApiError(401, "Wrong username or password")
+    if row["suspended_at"]:
+        raise ApiError(403, "This account has been suspended by an admin")
+    limits.clear(user_key)
     h.start_session(row["id"])
 
 
@@ -825,7 +1034,8 @@ def posts_json(db, rows, uid):
 
 
 def find_user(h, username):
-    row = h.db.execute("SELECT id, username, created_at, bio, avatar FROM users WHERE username = ?",
+    row = h.db.execute("SELECT id, username, created_at, bio, avatar, is_admin, suspended_at "
+                       "FROM users WHERE username = ?",
                        (username,)).fetchone()
     if not row:
         raise ApiError(404, "User not found")
@@ -836,8 +1046,9 @@ def feed_filter(h, uid):
     """Which posts a feed shows, minus people blocked either way and people you muted
     (muted people still show on their own profile and in your bookmarks)."""
     where, params, mutes_apply = base_feed_filter(h, uid)
+    where = f"({where}) AND u.suspended_at IS NULL"     # suspended accounts' posts are hidden
     if uid:
-        where = f"({where}) AND " + not_blocked_sql("p.user_id")
+        where += " AND " + not_blocked_sql("p.user_id")
         params = [*params, uid, uid]
         if mutes_apply:
             where += " AND " + not_muted_sql("p.user_id")
@@ -903,7 +1114,7 @@ def api_count_new(h):
 def api_get_post(h, post_id):
     uid = h.uid()
     row = h.db.execute(POST_SELECT + " WHERE p.id = ?", (uid, int(post_id))).fetchone()
-    if not row or (uid and blocked_between(h.db, uid, row["user_id"])):
+    if not row or (uid and blocked_between(h.db, uid, row["user_id"])) or is_suspended(h.db, row["user_id"]):
         raise ApiError(404, "Post not found")
     h.send_json({"post": posts_json(h.db, [row], uid)[0]})
 
@@ -961,7 +1172,7 @@ def own_post(h, post_id, user, verb):
     post = h.db.execute("SELECT id, user_id FROM posts WHERE id = ?", (int(post_id),)).fetchone()
     if not post:
         raise ApiError(404, "Post not found")
-    if post["user_id"] != user["id"]:
+    if post["user_id"] != user["id"] and not (verb == "delete" and user["is_admin"]):
         raise ApiError(403, f"You can only {verb} your own posts")
     return post
 
@@ -1044,7 +1255,7 @@ def api_list_replies(h, post_id):
     if uid:   # replies from people blocked either way or muted stay hidden
         hide = " AND " + not_blocked_sql("r.user_id") + " AND " + not_muted_sql("r.user_id")
         params = [uid, uid, uid]
-    rows = h.db.execute(REPLY_SELECT + f" WHERE r.post_id = ?{hide} ORDER BY r.id ASC",
+    rows = h.db.execute(REPLY_SELECT + f" WHERE r.post_id = ? AND u.suspended_at IS NULL{hide} ORDER BY r.id ASC",
                         (int(post_id), *params)).fetchall()
     h.send_json({"replies": replies_json(h.db, rows, uid)})
 
@@ -1077,7 +1288,7 @@ def api_delete_reply(h, reply_id):
     row = h.db.execute("SELECT user_id FROM replies WHERE id = ?", (int(reply_id),)).fetchone()
     if not row:
         raise ApiError(404, "Reply not found")
-    if row["user_id"] != user["id"]:
+    if row["user_id"] != user["id"] and not user["is_admin"]:
         raise ApiError(403, "You can only delete your own replies")
     with h.db:
         h.db.execute("DELETE FROM replies WHERE id = ?", (int(reply_id),))
@@ -1148,6 +1359,7 @@ def api_profile(h, username):
         "blocked_by_me": rel("SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?"),
         "blocks_me": rel("SELECT 1 FROM blocks WHERE blocked_id = ? AND blocker_id = ?"),
         "muted_by_me": rel("SELECT 1 FROM mutes WHERE muter_id = ? AND muted_id = ?"),
+        "suspended": bool(user["suspended_at"]), "is_admin": bool(user["is_admin"]),
     }})
 
 
@@ -1160,7 +1372,7 @@ def api_search_people(h):
     users = h.db.execute("""
         SELECT u.username, u.bio, u.avatar,
                (SELECT COUNT(*) FROM follows f WHERE f.followee_id = u.id) AS followers
-        FROM users u WHERE u.username LIKE ? ESCAPE '\\'
+        FROM users u WHERE u.username LIKE ? ESCAPE '\\' AND u.suspended_at IS NULL
         ORDER BY (u.username = ? COLLATE NOCASE) DESC, followers DESC, u.username LIMIT 8""",
         (pat, q)).fetchall()
     tags = h.db.execute("""
@@ -1245,8 +1457,10 @@ def api_my_relations(h):
 
 
 def hidden_actor_sql(col):
-    """Notifications and DM badges ignore people blocked either way or muted (3 params)."""
-    return not_blocked_sql(col) + " AND " + not_muted_sql(col)
+    """Notifications and DM badges ignore people blocked either way, muted or
+    suspended (3 params)."""
+    return (not_blocked_sql(col) + " AND " + not_muted_sql(col)
+            + f" AND {col} NOT IN (SELECT id FROM users WHERE suspended_at IS NOT NULL)")
 
 
 def api_notifications(h):
@@ -1273,7 +1487,10 @@ def api_unread_count(h):
                              + hidden_actor_sql("actor_id"), (user["id"],) * 4).fetchone()[0]
         messages = h.db.execute("SELECT COUNT(*) FROM messages WHERE recipient_id = ? AND read_at IS NULL "
                                 "AND " + hidden_actor_sql("sender_id"), (user["id"],) * 4).fetchone()[0]
-    h.send_json({"count": count, "messages": messages})
+    reports = None
+    if user and user["is_admin"]:
+        reports = h.db.execute("SELECT COUNT(*) FROM reports WHERE resolved_at IS NULL").fetchone()[0]
+    h.send_json({"count": count, "messages": messages, "reports": reports})
 
 
 def api_mark_read(h):
@@ -1377,6 +1594,339 @@ def api_send_message(h, username):
         add_attachments(h.db, "message_id", msg_id, items)
     row = h.db.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
     h.send_json({"message": messages_json(h.db, [row], me["id"])[0]}, 201)
+
+
+# ======================================================================
+# Reports and admin
+# ======================================================================
+
+def report_target(db, me, kind, target):
+    """(target id, target user id, snapshot text) for something `me` may report."""
+    def snap(author, body, atts=()):
+        files = "".join(f"\n📎 {a}" for a in atts)
+        return f"@{author}: {body}{files}"
+    if kind == "post":
+        r = db.execute("SELECT p.id, p.body, p.user_id, u.username FROM posts p JOIN users u ON u.id = p.user_id "
+                       "WHERE p.id = ?", (int(target),)).fetchone()
+        if not r or blocked_between(db, me["id"], r["user_id"]):
+            raise ApiError(404, "Post not found")
+        atts = [a["name"] for a in db.execute("SELECT name FROM attachments WHERE post_id = ?", (r["id"],))]
+        return r["id"], r["user_id"], snap(r["username"], r["body"], atts)
+    if kind == "reply":
+        r = db.execute("SELECT r.id, r.body, r.user_id, u.username FROM replies r JOIN users u ON u.id = r.user_id "
+                       "WHERE r.id = ?", (int(target),)).fetchone()
+        if not r:
+            raise ApiError(404, "Reply not found")
+        atts = [a["name"] for a in db.execute("SELECT name FROM attachments WHERE reply_id = ?", (r["id"],))]
+        return r["id"], r["user_id"], snap(r["username"], r["body"], atts)
+    if kind == "message":   # only a message sent to you; the admin sees just that message
+        r = db.execute("SELECT m.id, m.body, m.sender_id, u.username FROM messages m "
+                       "JOIN users u ON u.id = m.sender_id WHERE m.id = ? AND m.recipient_id = ?",
+                       (int(target), me["id"])).fetchone()
+        if not r:
+            raise ApiError(404, "Message not found")
+        atts = [a["name"] for a in db.execute("SELECT name FROM attachments WHERE message_id = ?", (r["id"],))]
+        return r["id"], r["sender_id"], snap(r["username"], r["body"], atts)
+    if kind == "user":
+        r = db.execute("SELECT id, username, bio FROM users WHERE username = ?", (str(target),)).fetchone()
+        if not r:
+            raise ApiError(404, "User not found")
+        return r["id"], r["id"], f"@{r['username']} (bio: {r['bio'] or 'none'})"
+    raise ApiError(400, "Bad report")
+
+
+def api_create_report(h):
+    me = h.require_user()
+    data = h.read_json()
+    kind = str(data.get("kind", ""))
+    target_id, target_user, snapshot = report_target(h.db, me, kind, data.get("target", ""))
+    if target_user == me["id"]:
+        raise ApiError(400, "You can't report yourself")
+    reason = clean_text(data.get("reason"), MAX_REPORT_LEN, "Reports")
+    with h.db:
+        if h.db.execute("SELECT 1 FROM reports WHERE reporter_id = ? AND kind = ? AND target_id = ? "
+                        "AND resolved_at IS NULL", (me["id"], kind, target_id)).fetchone():
+            raise ApiError(409, "You've already reported this. An admin will look at it.")
+        h.db.execute("INSERT INTO reports (reporter_id, kind, target_id, target_user_id, reason, snapshot, "
+                     "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (me["id"], kind, target_id, target_user, reason, snapshot[:4000], int(time.time())))
+    h.send_json({"ok": True}, 201)
+
+
+def api_admin_reports(h):
+    h.require_admin()
+    resolved = h.query.get("status", ["open"])[0] == "resolved"
+    rows = h.db.execute(f"""
+        SELECT r.*, rep.username AS reporter, t.username AS target_user, t.suspended_at,
+               res.username AS resolver
+        FROM reports r LEFT JOIN users rep ON rep.id = r.reporter_id
+        LEFT JOIN users t ON t.id = r.target_user_id LEFT JOIN users res ON res.id = r.resolved_by
+        WHERE r.resolved_at IS {'NOT' if resolved else ''} NULL
+        ORDER BY r.id {'DESC' if resolved else 'ASC'} LIMIT 200""").fetchall()
+    def still_there(r):
+        table = {"post": "posts", "reply": "replies", "message": "messages", "user": "users"}[r["kind"]]
+        return h.db.execute(f"SELECT 1 FROM {table} WHERE id = ?", (r["target_id"],)).fetchone() is not None
+    h.send_json({"reports": [{
+        "id": r["id"], "kind": r["kind"], "target_id": r["target_id"], "reason": r["reason"],
+        "snapshot": r["snapshot"], "created_at": r["created_at"], "reporter": r["reporter"],
+        "target_user": r["target_user"], "target_suspended": bool(r["suspended_at"]),
+        "exists": still_there(r), "resolved_at": r["resolved_at"], "resolution": r["resolution"],
+        "resolver": r["resolver"]} for r in rows]})
+
+
+def suspend_user(db, user_id, on):
+    db.execute("UPDATE users SET suspended_at = ? WHERE id = ?", (int(time.time()) if on else None, user_id))
+    if on:
+        db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+
+def api_admin_resolve(h, report_id):
+    admin = h.require_admin()
+    action = str(h.read_json().get("action", ""))
+    if action not in ("dismiss", "delete", "suspend", "delete+suspend"):
+        raise ApiError(400, "Bad action")
+    r = h.db.execute("SELECT * FROM reports WHERE id = ?", (int(report_id),)).fetchone()
+    if not r:
+        raise ApiError(404, "Report not found")
+    with h.db:
+        if "delete" in action and r["kind"] != "user":
+            table = {"post": "posts", "reply": "replies", "message": "messages"}[r["kind"]]
+            h.db.execute(f"DELETE FROM {table} WHERE id = ?", (r["target_id"],))
+        if "suspend" in action and r["target_user_id"]:
+            target = h.db.execute("SELECT is_admin FROM users WHERE id = ?", (r["target_user_id"],)).fetchone()
+            if target and target["is_admin"]:
+                raise ApiError(400, "Admins can't be suspended. Remove their admin role first.")
+            suspend_user(h.db, r["target_user_id"], True)
+        resolution = {"dismiss": "dismissed", "delete": "deleted", "suspend": "suspended"}.get(action, action)
+        # one decision settles every open report about the same thing
+        h.db.execute("UPDATE reports SET resolved_at = ?, resolved_by = ?, resolution = ? "
+                     "WHERE kind = ? AND target_id = ? AND resolved_at IS NULL",
+                     (int(time.time()), admin["id"], resolution, r["kind"], r["target_id"]))
+    if "delete" in action:
+        gc_blobs(h.db)
+    h.send_json({"ok": True})
+
+
+def api_admin_users(h):
+    h.require_admin()
+    q = h.query.get("q", [""])[0].strip().lstrip("@")[:20]
+    rows = h.db.execute("""
+        SELECT u.username, u.avatar, u.created_at, u.is_admin, u.suspended_at, i.username AS inviter,
+               (SELECT COUNT(*) FROM posts p WHERE p.user_id = u.id) AS posts,
+               (SELECT COUNT(*) FROM reports r WHERE r.target_user_id = u.id) AS reports
+        FROM users u LEFT JOIN users i ON i.id = u.invited_by
+        WHERE u.username LIKE ? ESCAPE '\\'
+        ORDER BY u.suspended_at IS NULL, u.id DESC LIMIT 200""", (like_pattern(q),)).fetchall()
+    h.send_json({"users": [{
+        "username": r["username"], "avatar": avatar_url(r["avatar"]), "joined": r["created_at"],
+        "is_admin": bool(r["is_admin"]), "suspended": bool(r["suspended_at"]), "invited_by": r["inviter"],
+        "posts": r["posts"], "reports": r["reports"]} for r in rows]})
+
+
+def api_admin_update_user(h, username):
+    admin = h.require_admin()
+    user = find_user(h, username)
+    data = h.read_json()
+    if user["id"] == admin["id"]:
+        raise ApiError(400, "You can't change your own account here")
+    with h.db:
+        if "admin" in data:
+            if data["admin"] and user["suspended_at"]:
+                raise ApiError(400, "Unsuspend the account first")
+            h.db.execute("UPDATE users SET is_admin = ? WHERE id = ?", (int(bool(data["admin"])), user["id"]))
+        if "suspended" in data:
+            if data["suspended"] and user["is_admin"]:
+                raise ApiError(400, "Admins can't be suspended. Remove their admin role first.")
+            suspend_user(h.db, user["id"], bool(data["suspended"]))
+    h.send_json({"ok": True})
+
+
+def invite_dict(r, now):
+    status = ("revoked" if r["revoked"] else "used up" if r["uses"] >= r["max_uses"]
+              else "expired" if r["expires_at"] and r["expires_at"] <= now else "active")
+    return {"code": r["code"], "created_at": r["created_at"], "max_uses": r["max_uses"], "uses": r["uses"],
+            "expires_at": r["expires_at"], "note": r["note"], "status": status,
+            "created_by": r["creator"] if "creator" in r.keys() else None}
+
+
+def new_invite(db, creator_id, max_uses=1, days=None, note=""):
+    code = secrets.token_urlsafe(9)
+    now = int(time.time())
+    db.execute("INSERT INTO invites (code, created_by, created_at, max_uses, expires_at, note) "
+               "VALUES (?, ?, ?, ?, ?, ?)",
+               (code, creator_id, now, max_uses, now + int(days * 86400) if days else None, note))
+    return code
+
+
+def api_admin_invites(h):
+    h.require_admin()
+    now = int(time.time())
+    rows = h.db.execute("SELECT i.*, u.username AS creator FROM invites i LEFT JOIN users u ON u.id = i.created_by "
+                        "ORDER BY i.created_at DESC LIMIT 200").fetchall()
+    h.send_json({"invites": [invite_dict(r, now) for r in rows]})
+
+
+def api_admin_create_invite(h):
+    admin = h.require_admin()
+    data = h.read_json()
+    try:
+        max_uses = int(data.get("max_uses") or 1)
+        days = float(data.get("days") or 0) or None
+    except (TypeError, ValueError):
+        raise ApiError(400, "Uses and days must be numbers")
+    if not 1 <= max_uses <= 1000 or (days is not None and not 0 < days <= 3650):
+        raise ApiError(400, "Uses: 1-1000. Days: up to 3650, or empty for no expiry")
+    note = clean_text(data.get("note"), 100, "Notes")
+    with h.db:
+        code = new_invite(h.db, admin["id"], max_uses, days, note)
+    row = h.db.execute("SELECT * FROM invites WHERE code = ?", (code,)).fetchone()
+    h.send_json({"invite": invite_dict(row, int(time.time()))}, 201)
+
+
+def api_admin_revoke_invite(h, code):
+    h.require_admin()
+    with h.db:
+        if not h.db.execute("UPDATE invites SET revoked = 1 WHERE code = ?", (code,)).rowcount:
+            raise ApiError(404, "Invite not found")
+    h.send_json({"ok": True})
+
+
+def api_admin_overview(h):
+    h.require_admin()
+    one = lambda sql: h.db.execute(sql).fetchone()[0]
+    h.send_json({
+        "signup_mode": signup_mode(h.db),
+        "users": one("SELECT COUNT(*) FROM users"),
+        "suspended": one("SELECT COUNT(*) FROM users WHERE suspended_at IS NOT NULL"),
+        "posts": one("SELECT COUNT(*) FROM posts"),
+        "open_reports": one("SELECT COUNT(*) FROM reports WHERE resolved_at IS NULL"),
+        "backup": backup_status(),
+        "trust_proxy": TRUST_PROXY, "proxy_seen": proxy_seen,
+    })
+
+
+def api_admin_settings(h):
+    h.require_admin()
+    mode = str(h.read_json().get("signup_mode", ""))
+    if mode not in SIGNUP_MODES:
+        raise ApiError(400, "Signup mode must be open, invite or closed")
+    with h.db:
+        set_setting(h.db, "signup_mode", mode)
+    h.send_json({"signup_mode": mode})
+
+
+def api_admin_backup(h):
+    h.require_admin()
+    try:
+        name = run_backup()
+    except BackupBusy:
+        raise ApiError(409, "A backup is already running")
+    except OSError as e:
+        raise ApiError(500, f"Backup failed: {e}")
+    h.send_json({"backup": backup_status(), "name": name})
+
+
+# ======================================================================
+# Backups: a consistent copy of the database plus every stored file.
+#   BACKUP_DIR/2026-12-09_031500/social.db   database snapshot
+#   BACKUP_DIR/2026-12-09_031500/avatars/     profile pictures
+#   BACKUP_DIR/files/                         file contents, shared by all snapshots
+# ======================================================================
+
+class BackupBusy(Exception):
+    pass
+
+
+backup_lock = threading.Lock()
+SNAPSHOT_RE = re.compile(r"\d{4}-\d\d-\d\d_\d{6}")
+
+
+def snapshots():
+    if not os.path.isdir(BACKUP_DIR):
+        return []
+    return sorted(n for n in os.listdir(BACKUP_DIR)
+                  if SNAPSHOT_RE.fullmatch(n) and os.path.isfile(os.path.join(BACKUP_DIR, n, "social.db")))
+
+
+def backup_status():
+    snaps = snapshots()
+    last = None
+    if snaps:
+        last = int(time.mktime(time.strptime(snaps[-1], "%Y-%m-%d_%H%M%S")))
+    return {"dir": BACKUP_DIR, "count": len(snaps), "last": last,
+            "every_hours": BACKUP_EVERY_HOURS, "keep": BACKUP_KEEP}
+
+
+def run_backup():
+    if not backup_lock.acquire(blocking=False):
+        raise BackupBusy()
+    try:
+        name = time.strftime("%Y-%m-%d_%H%M%S")
+        final = os.path.join(BACKUP_DIR, name)
+        work = final + ".partial"
+        files_dir = os.path.join(BACKUP_DIR, "files")
+        os.makedirs(work, exist_ok=True)
+        os.makedirs(files_dir, exist_ok=True)
+        src = connect()
+        dst = sqlite3.connect(os.path.join(work, "social.db"))
+        try:
+            src.backup(dst)                 # safe while the site is running
+            dst.execute("PRAGMA journal_mode = DELETE")   # one self-contained file
+        finally:
+            dst.close()
+            src.close()
+        # stored files never change (they're named by their content), so copy only new ones
+        snap = sqlite3.connect(os.path.join(work, "social.db"))
+        shas = [r[0] for r in snap.execute("SELECT sha256 FROM blobs")]
+        snap.close()
+        for sha in shas:
+            target = os.path.join(files_dir, sha)
+            if not os.path.exists(target) and os.path.exists(blob_path(sha)):
+                shutil.copy2(blob_path(sha), target + ".tmp")
+                os.replace(target + ".tmp", target)
+        if os.path.isdir(AVATAR_DIR):
+            shutil.copytree(AVATAR_DIR, os.path.join(work, "avatars"))
+        os.replace(work, final)
+        prune_backups()
+        return name
+    finally:
+        backup_lock.release()
+
+
+def prune_backups():
+    snaps = snapshots()
+    for old in snaps[:-BACKUP_KEEP] if BACKUP_KEEP > 0 else []:
+        shutil.rmtree(os.path.join(BACKUP_DIR, old), ignore_errors=True)
+    for leftover in os.listdir(BACKUP_DIR):      # interrupted runs
+        if leftover.endswith(".partial") and SNAPSHOT_RE.fullmatch(leftover[:-8]):
+            shutil.rmtree(os.path.join(BACKUP_DIR, leftover), ignore_errors=True)
+    keep = set()
+    for name in snapshots():
+        db = sqlite3.connect(f"file:{os.path.join(BACKUP_DIR, name, 'social.db')}?mode=ro", uri=True)
+        keep.update(r[0] for r in db.execute("SELECT sha256 FROM blobs"))
+        db.close()
+    files_dir = os.path.join(BACKUP_DIR, "files")
+    for f in os.listdir(files_dir):
+        if f not in keep:
+            os.remove(os.path.join(files_dir, f))
+
+
+def backup_loop():
+    if BACKUP_EVERY_HOURS <= 0:
+        return
+    time.sleep(60)          # let the server settle after starting
+    while True:
+        status = backup_status()
+        due = status["last"] is None or time.time() - status["last"] >= BACKUP_EVERY_HOURS * 3600
+        if due:
+            try:
+                name = run_backup()
+                print(f"Backup saved: {os.path.join(BACKUP_DIR, name)}")
+            except BackupBusy:
+                pass
+            except Exception:
+                traceback.print_exc()
+        time.sleep(600)
 
 
 # ======================================================================
@@ -1603,6 +2153,7 @@ ROUTES = [
     ("DELETE", r"/api/me/avatar",                   api_delete_avatar),
     ("POST",   r"/api/me/password",                 api_change_password),
     ("POST",   r"/api/me/delete",                   api_delete_account),
+    ("GET",    r"/api/config",                      api_config),
     ("POST",   r"/api/signup",                      api_signup),
     ("POST",   r"/api/login",                       api_login),
     ("POST",   r"/api/logout",                      api_logout),
@@ -1631,6 +2182,17 @@ ROUTES = [
     ("GET",    r"/api/messages",                    api_inbox),
     ("GET",    r"/api/messages/(\w{1,20})",         api_thread),
     ("POST",   r"/api/messages/(\w{1,20})",         api_send_message),
+    ("POST",   r"/api/reports",                     api_create_report),
+    ("GET",    r"/api/admin",                       api_admin_overview),
+    ("PATCH",  r"/api/admin/settings",              api_admin_settings),
+    ("POST",   r"/api/admin/backup",                api_admin_backup),
+    ("GET",    r"/api/admin/reports",               api_admin_reports),
+    ("POST",   r"/api/admin/reports/(\d+)",         api_admin_resolve),
+    ("GET",    r"/api/admin/users",                 api_admin_users),
+    ("PATCH",  r"/api/admin/users/(\w{1,20})",      api_admin_update_user),
+    ("GET",    r"/api/admin/invites",               api_admin_invites),
+    ("POST",   r"/api/admin/invites",               api_admin_create_invite),
+    ("DELETE", r"/api/admin/invites/([\w-]{1,40})", api_admin_revoke_invite),
     ("GET",    r"/api/drive",                       api_drive_list),
     ("POST",   r"/api/drive/folders",               api_drive_new_folder),
     ("POST",   r"/api/drive/files",                 api_drive_new_file),
@@ -1642,10 +2204,45 @@ ROUTES = [
 ]
 
 
+USAGE = """Usage:
+  python3 server.py                     run the site
+  python3 server.py backup              save a backup now
+  python3 server.py invite [USES]       print a new invite link (default: single use)
+  python3 server.py make-admin NAME     give NAME the admin role
+"""
+
+
+def cli(args):
+    init_db()
+    db = connect()
+    if args[0] == "backup":
+        print("Backup saved:", os.path.join(BACKUP_DIR, run_backup()))
+    elif args[0] == "invite":
+        with db:
+            code = new_invite(db, None, int(args[1]) if len(args) > 1 else 1, note="from the command line")
+        print(f"Invite code: {code}\nLink: <your site address>/#/join/{code}")
+    elif args[0] == "make-admin" and len(args) == 2:
+        with db:
+            if not db.execute("UPDATE users SET is_admin = 1, suspended_at = NULL WHERE username = ?",
+                              (args[1],)).rowcount:
+                sys.exit(f"No user called {args[1]}")
+        print(f"@{args[1]} is now an admin")
+    else:
+        sys.exit(USAGE)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        cli(sys.argv[1:])
+        sys.exit()
     init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    threading.Thread(target=backup_loop, daemon=True).start()
     print(f"MiniSocial running at http://{HOST}:{PORT}  (Ctrl+C to stop)")
+    if BACKUP_EVERY_HOURS > 0:
+        print(f"Backups: every {BACKUP_EVERY_HOURS:g} h to {BACKUP_DIR} (keeping {BACKUP_KEEP})")
+    if TRUST_PROXY:
+        print("TRUST_PROXY is on: only run this way behind a tunnel or proxy on this machine")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
