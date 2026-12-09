@@ -52,6 +52,11 @@
           <span><strong id="stat-followers">0</strong> followers</span>
           <span><strong id="stat-following">0</strong> following</span>
         </div>
+        <p id="profile-notice" class="notice" hidden></p>
+        <div id="profile-actions" class="profile-actions" hidden>
+          <button id="mute-btn" class="link" type="button">🔇 Mute</button>
+          <button id="block-btn" class="link danger" type="button">🚫 Block</button>
+        </div>
       </section>
 
       <section id="tag-head" class="card" hidden>
@@ -118,13 +123,18 @@
       <div class="thread-head">
         <a href="#/messages" class="icon-btn" title="All messages">←</a>
         <a id="thread-who" class="thread-who"></a>
+        <span id="thread-muted" class="muted" hidden title="Muted: new messages don't count as unread">🔇 Muted</span>
       </div>
       <div id="thread-scroll" class="thread-scroll">
         <button id="thread-more" class="link wide-link" hidden>Load older messages</button>
         <div id="thread-list"></div>
         <p id="thread-empty" class="muted center" hidden>No messages yet. Say hi!</p>
       </div>
+      <p id="dm-notice" class="notice dm-notice" hidden></p>
+      <div id="dm-pending" class="dm-pending"></div>
       <form id="dm-form" class="dm-form">
+        <button type="button" class="icon-btn dm-attach" id="dm-attach"
+                title="Attach from your Drive. Only you and this person can open it.">📎</button>
         <textarea name="body" rows="1" placeholder="Write a message…" title="Enter to send, Shift+Enter for a new line"></textarea>
         <button type="submit">Send</button>
       </form>
@@ -163,6 +173,13 @@
           <button type="button" data-theme="dark" role="radio">Dark</button>
         </div>
         <p class="muted">Auto follows your device's setting. Saved in this browser.</p>
+      </div>
+
+      <div class="card">
+        <h3>Blocked and muted accounts</h3>
+        <p class="muted">Blocked people can't see your posts, follow you, reply, like or message you, and you won't see theirs.
+          Muted people don't know they're muted: their posts leave your feeds and their notifications and messages go quiet.</p>
+        <div id="relations"></div>
       </div>
 
       <div class="card">

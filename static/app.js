@@ -1078,12 +1078,30 @@ async function loadProfile(username) {
     $("#stat-followers").textContent = user.follower_count;
     $("#stat-following").textContent = user.following_count;
 
+    const blocked = user.blocked_by_me || user.blocks_me;
+    const notice = $("#profile-notice");
+    notice.textContent = user.blocked_by_me
+      ? `You blocked @${user.username}. Neither of you can see the other's posts or send messages.`
+      : user.blocks_me ? `@${user.username} has blocked you.`
+      : user.muted_by_me ? `You muted @${user.username}. Their posts stay out of your feeds, and their notifications and messages are silent. They aren't told.`
+      : "";
+    notice.hidden = !me || !notice.textContent;
+    $("#profile-actions").hidden = !me || user.is_me;
+    const muteBtn = $("#mute-btn"), blockBtn = $("#block-btn");
+    muteBtn.textContent = user.muted_by_me ? "🔊 Unmute" : "🔇 Mute";
+    blockBtn.textContent = user.blocked_by_me ? "Unblock" : "🚫 Block";
+    muteBtn.onclick = () => toggleRelation(user.username, "mute");
+    blockBtn.onclick = () => {
+      if (!user.blocked_by_me && !confirm(`Block @${user.username}? You'll unfollow each other, and neither of you will see the other's posts or be able to message.`)) return;
+      toggleRelation(user.username, "block");
+    };
+
     const msgBtn = $("#message-btn");
-    msgBtn.hidden = !me || user.is_me;
+    msgBtn.hidden = !me || user.is_me || blocked;
     msgBtn.href = `#/messages/${encodeURIComponent(user.username)}`;
 
     const btn = $("#follow-btn");
-    btn.hidden = !me || user.is_me;
+    btn.hidden = !me || user.is_me || blocked;
     const setFollow = (on) => {
       btn.textContent = on ? "Following" : "Follow";
       btn.classList.toggle("following", on);
@@ -1105,7 +1123,37 @@ async function loadProfile(username) {
     $("#profile-bio").replaceChildren();
     $("#follow-btn").hidden = true;
     $("#message-btn").hidden = true;
+    $("#profile-actions").hidden = $("#profile-notice").hidden = true;
   }
+}
+
+async function toggleRelation(username, kind) {
+  try {
+    await api(`/api/users/${encodeURIComponent(username)}/${kind}`, { method: "POST" });
+  } catch (err) { return alert(err.message); }
+  if (view.name === "user") { loadProfile(view.user); loadFeed(); }
+  if (view.name === "settings") loadRelations();
+  checkNotifications();
+}
+
+async function loadRelations() {
+  const box = $("#relations");
+  box.replaceChildren(el("p", "muted", "Loading…"));
+  try {
+    const { blocked, muted } = await api("/api/me/relations");
+    box.replaceChildren();
+    const row = (u, label, kind) => {
+      const name = el("a", null, "@" + u.username);
+      name.href = profileLink(u.username);
+      const undo = el("button", "secondary small", kind === "block" ? "Unblock" : "Unmute");
+      undo.onclick = () => toggleRelation(u.username, kind);
+      return el("div", "relation", avatar(u.username, u.avatar, 32),
+        el("div", "grow", name, " ", el("span", "muted", label)), undo);
+    };
+    blocked.forEach((u) => box.append(row(u, "blocked", "block")));
+    muted.forEach((u) => box.append(row(u, "muted", "mute")));
+    if (!blocked.length && !muted.length) box.append(el("p", "muted", "You haven't blocked or muted anyone."));
+  } catch (err) { box.replaceChildren(el("p", "error", err.message)); }
 }
 
 const VERBS = {
@@ -1155,6 +1203,7 @@ function loadSettings() {
   $("#bio-input").value = me.bio;
   $("#bio-counter").textContent = `${me.bio.length}/${MAX_BIO}`;
   for (const id of ["#bio-msg", "#password-msg", "#delete-msg"]) $(id).textContent = "";
+  loadRelations();
 }
 
 $("#avatar-input").addEventListener("change", async (e) => {
@@ -1235,9 +1284,12 @@ async function loadInbox(showLoading = true) {
       box.append(el("p", "muted center", "No conversations yet. Start one above, or press Message on someone's profile."));
     }
     for (const c of conversations) {
-      const snippet = (c.last.mine ? "You: " : "") + stripMarkdown(c.last.body);
+      const text = stripMarkdown(c.last.body) ||
+        (c.last.files ? `📎 ${c.last.files === 1 ? "Attachment" : c.last.files + " attachments"}` : "");
+      const snippet = (c.last.mine ? "You: " : "") + text;
       const top = el("div", "top", el("strong", null, "@" + c.username),
-        el("span", "muted", timeAgo(c.last.created_at)));
+        el("span", "muted", timeAgo(c.last.created_at)),
+        c.blocked ? el("span", "flag", "🚫 Blocked") : c.muted ? el("span", "flag", "🔇 Muted") : null);
       const a = el("a", "card convo" + (c.unread ? " unread" : ""), avatar(c.username, c.avatar, 44),
         el("div", "grow", top, el("div", "snippet", snippet)),
         c.unread ? el("span", "count", c.unread > 99 ? "99+" : String(c.unread)) : null);
@@ -1282,9 +1334,15 @@ function drawThread(mode) {
     if (d !== day) { list.append(el("div", "dm-day", d)); day = d; }
     let when = clock(m.created_at);
     if (m === lastMine && m.id <= dm.seenUpto) when += " · Seen";
-    const bubble = el("div", "bubble rich", renderRich(m.body));
-    bubble.title = new Date(m.created_at * 1000).toLocaleString();
-    list.append(el("div", "dm" + (m.mine ? " mine" : ""), bubble, el("div", "when", when)));
+    const row = el("div", "dm" + (m.mine ? " mine" : ""));
+    if (m.body) {
+      const bubble = el("div", "bubble rich", renderRich(m.body));
+      bubble.title = new Date(m.created_at * 1000).toLocaleString();
+      row.append(bubble);
+    }
+    if (m.attachments?.length) row.append(el("div", "dm-files", renderAttachments(m.attachments, null)));
+    row.append(el("div", "when", when));
+    list.append(row);
   }
   $("#thread-empty").hidden = dm.messages.length > 0;
   $("#thread-more").hidden = !dm.hasMore;
@@ -1299,6 +1357,9 @@ async function openThread(username) {
   $("#thread-list").replaceChildren();
   $("#thread-empty").hidden = $("#thread-more").hidden = true;
   $("#dm-error").textContent = "";
+  $("#dm-notice").hidden = $("#thread-muted").hidden = true;
+  dmFiles = [];
+  drawDmPending();
   const form = $("#dm-form");
   form.hidden = true;
   try {
@@ -1307,10 +1368,16 @@ async function openThread(username) {
     Object.assign(dm, { user: r.user, messages: r.messages, hasMore: r.has_more, seenUpto: r.seen_upto });
     who.replaceChildren(avatar(r.user.username, r.user.avatar, 32), "@" + r.user.username);
     who.href = profileLink(r.user.username);
-    form.hidden = r.user.is_me;
-    if (r.user.is_me) $("#dm-error").textContent = "You can't message yourself.";
+    const u = r.user, canSend = !u.is_me && !u.blocked_by_me && !u.blocks_me;
+    form.hidden = !canSend;
+    $("#thread-muted").hidden = !u.muted_by_me;
+    const notice = u.is_me ? "You can't message yourself."
+      : u.blocked_by_me ? `You blocked @${u.username}, so neither of you can send messages. Unblock them from their profile to chat again.`
+      : u.blocks_me ? "You can't reply to this conversation." : "";
+    $("#dm-notice").textContent = notice;
+    $("#dm-notice").hidden = !notice;
     drawThread("bottom");
-    if (!r.user.is_me) form.elements.body.focus();
+    if (canSend) form.elements.body.focus();
     checkNotifications();   // the badge drops now that these are read
   } catch (err) {
     who.replaceChildren(el("span", "error", err.message));
@@ -1325,6 +1392,27 @@ $("#thread-more").onclick = async () => {
     dm.hasMore = r.has_more;
     drawThread("keep");
   } catch (err) { alert(err.message); }
+};
+
+// Files picked for the next message. They're copied into the message, so they stay
+// private to the two of you even if you later delete them from your Drive.
+let dmFiles = [];
+function drawDmPending() {
+  const box = $("#dm-pending");
+  box.replaceChildren();
+  if (dmFiles.length) {
+    box.append(renderAttachments(dmFiles, (a) => { dmFiles = dmFiles.filter((f) => f !== a); drawDmPending(); }));
+  }
+}
+$("#dm-attach").onclick = async () => {
+  const picked = await pickFromDrive();
+  for (const p of picked) if (!dmFiles.some((f) => f.id === p.id)) dmFiles.push(p);
+  if (dmFiles.length > MAX_ATTACH) {
+    dmFiles = dmFiles.slice(0, MAX_ATTACH);
+    alert(`You can attach up to ${MAX_ATTACH} files.`);
+  }
+  drawDmPending();
+  dmText.focus();
 };
 
 async function pollThread() {
@@ -1363,14 +1451,16 @@ $("#dm-form").addEventListener("submit", async (e) => {
   const body = dmText.value.trim();
   const err = $("#dm-error");
   err.textContent = "";
-  if (!body || !dm.user) return;
+  if ((!body && !dmFiles.length) || !dm.user) return;
   if (body.length > MAX_MESSAGE) return (err.textContent = `Messages are limited to ${MAX_MESSAGE} characters`);
   const button = $("#dm-form button");
   button.disabled = true;
   try {
     const { message } = await api(`/api/messages/${encodeURIComponent(dm.user.username)}`,
-      { method: "POST", json: { body } });
+      { method: "POST", json: { body, attachments: dmFiles.map((f) => f.id) } });
     if (!dm.messages.some((m) => m.id === message.id)) dm.messages.push(message);
+    dmFiles = [];
+    drawDmPending();
     dmText.value = "";
     fitDmText();
     drawThread("bottom");

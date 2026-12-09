@@ -116,7 +116,8 @@ CREATE TABLE IF NOT EXISTS attachments (
     reply_id INTEGER REFERENCES replies(id) ON DELETE CASCADE,
     blob_id  INTEGER NOT NULL REFERENCES blobs(id),
     name     TEXT NOT NULL,
-    position INTEGER NOT NULL DEFAULT 0
+    position INTEGER NOT NULL DEFAULT 0,
+    message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE   -- private: DM files
 );
 CREATE TABLE IF NOT EXISTS post_tags (
     post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -148,6 +149,22 @@ CREATE TABLE IF NOT EXISTS messages (
     read_at      INTEGER,
     CHECK (sender_id != recipient_id)
 );
+-- Block: neither person can see or reach the other. Mute: one-way and silent.
+CREATE TABLE IF NOT EXISTS blocks (
+    blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (blocker_id, blocked_id),
+    CHECK (blocker_id != blocked_id)
+);
+CREATE TABLE IF NOT EXISTS mutes (
+    muter_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    muted_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (muter_id, muted_id),
+    CHECK (muter_id != muted_id)
+);
+CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked_id);
 CREATE INDEX IF NOT EXISTS idx_msg_pair      ON messages(sender_id, recipient_id, id);
 CREATE INDEX IF NOT EXISTS idx_msg_unread    ON messages(recipient_id, read_at);
 CREATE INDEX IF NOT EXISTS idx_likes_post      ON likes(post_id);
@@ -323,6 +340,10 @@ def init_db():
     post_cols = columns(conn, "posts")
     if "edited_at" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN edited_at INTEGER")
+    if "message_id" not in columns(conn, "attachments"):
+        conn.execute("ALTER TABLE attachments ADD COLUMN message_id INTEGER "
+                     "REFERENCES messages(id) ON DELETE CASCADE")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_attach_message ON attachments(message_id)")
     if "image" in post_cols:   # version 1/2 stored one image per post
         with write_lock(conn):
             for row in conn.execute(
@@ -365,8 +386,32 @@ def mentioned_ids(db, text, author_id):
     return ids
 
 
+# ---- blocks and mutes ----
+def blocked_between(db, a, b):
+    """True if either person has blocked the other."""
+    return db.execute("SELECT 1 FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) "
+                      "OR (blocker_id = ? AND blocked_id = ?)", (a, b, b, a)).fetchone() is not None
+
+
+def ensure_can_interact(db, me_id, other_id):
+    if me_id != other_id and blocked_between(db, me_id, other_id):
+        raise ApiError(403, "You can't interact with this account")
+
+
+def not_blocked_sql(col):
+    """SQL condition: the user in `col` and the viewer haven't blocked each other.
+    Takes two parameters: the viewer's id, twice."""
+    return (f"{col} NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = ?) "
+            f"AND {col} NOT IN (SELECT blocker_id FROM blocks WHERE blocked_id = ?)")
+
+
+def not_muted_sql(col):
+    """SQL condition: the viewer hasn't muted the user in `col`. One parameter: viewer id."""
+    return f"{col} NOT IN (SELECT muted_id FROM mutes WHERE muter_id = ?)"
+
+
 def notify(db, user_id, actor_id, kind, post_id=None):
-    if user_id != actor_id:
+    if user_id != actor_id and not blocked_between(db, user_id, actor_id):
         db.execute("""INSERT INTO notifications (user_id, actor_id, type, post_id, created_at)
                       VALUES (?, ?, ?, ?, ?)""", (user_id, actor_id, kind, post_id, int(time.time())))
 
@@ -788,30 +833,43 @@ def find_user(h, username):
 
 
 def feed_filter(h, uid):
+    """Which posts a feed shows, minus people blocked either way and people you muted
+    (muted people still show on their own profile and in your bookmarks)."""
+    where, params, mutes_apply = base_feed_filter(h, uid)
+    if uid:
+        where = f"({where}) AND " + not_blocked_sql("p.user_id")
+        params = [*params, uid, uid]
+        if mutes_apply:
+            where += " AND " + not_muted_sql("p.user_id")
+            params.append(uid)
+    return where, params
+
+
+def base_feed_filter(h, uid):
     """Which posts a feed shows. Order is always newest first, never ranked.
     ?user=NAME | ?tag=TAG | ?q=WORDS | ?feed=following | ?feed=bookmarks | (everyone)"""
     username = h.query.get("user", [""])[0]
     if username:
-        return "p.user_id = ?", [find_user(h, username)["id"]]
+        return "p.user_id = ?", [find_user(h, username)["id"]], False
     tag = h.query.get("tag", [""])[0]
     if tag:
-        return "p.id IN (SELECT post_id FROM post_tags WHERE tag = ?)", [tag.lower()]
+        return "p.id IN (SELECT post_id FROM post_tags WHERE tag = ?)", [tag.lower()], True
     words = search_words(h)
     if words:
         # every word must appear in the post or be the author's name
         return " AND ".join(["(p.body LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\')"] * len(words)), \
-            [p for w in words for p in (w, w)]
+            [p for w in words for p in (w, w)], True
     feed = h.query.get("feed", ["all"])[0]
     if feed == "bookmarks":
         if not uid:
             raise ApiError(401, "Please log in")
-        return "p.id IN (SELECT post_id FROM bookmarks WHERE user_id = ?)", [uid]
+        return "p.id IN (SELECT post_id FROM bookmarks WHERE user_id = ?)", [uid], False
     if feed == "following":
         if not uid:
             raise ApiError(401, "Please log in")
         return ("(p.user_id = ? OR p.user_id IN "
-                "(SELECT followee_id FROM follows WHERE follower_id = ?))"), [uid, uid]
-    return "1", []
+                "(SELECT followee_id FROM follows WHERE follower_id = ?))"), [uid, uid], True
+    return "1", [], True
 
 
 def like_pattern(word):
@@ -845,7 +903,7 @@ def api_count_new(h):
 def api_get_post(h, post_id):
     uid = h.uid()
     row = h.db.execute(POST_SELECT + " WHERE p.id = ?", (uid, int(post_id))).fetchone()
-    if not row:
+    if not row or (uid and blocked_between(h.db, uid, row["user_id"])):
         raise ApiError(404, "Post not found")
     h.send_json({"post": posts_json(h.db, [row], uid)[0]})
 
@@ -941,6 +999,7 @@ def api_toggle_like(h, post_id):
     post = h.db.execute("SELECT id, user_id FROM posts WHERE id = ?", (int(post_id),)).fetchone()
     if not post:
         raise ApiError(404, "Post not found")
+    ensure_can_interact(h.db, user["id"], post["user_id"])
     with h.db:
         liked = h.db.execute("DELETE FROM likes WHERE user_id = ? AND post_id = ?",
                              (user["id"], post["id"])).rowcount == 0
@@ -981,8 +1040,12 @@ REPLY_SELECT = """SELECT r.id, r.body, r.created_at, r.user_id, u.username, u.av
 
 def api_list_replies(h, post_id):
     uid = h.uid()
-    rows = h.db.execute(REPLY_SELECT + " WHERE r.post_id = ? ORDER BY r.id ASC",
-                        (int(post_id),)).fetchall()
+    hide, params = "", []
+    if uid:   # replies from people blocked either way or muted stay hidden
+        hide = " AND " + not_blocked_sql("r.user_id") + " AND " + not_muted_sql("r.user_id")
+        params = [uid, uid, uid]
+    rows = h.db.execute(REPLY_SELECT + f" WHERE r.post_id = ?{hide} ORDER BY r.id ASC",
+                        (int(post_id), *params)).fetchall()
     h.send_json({"replies": replies_json(h.db, rows, uid)})
 
 
@@ -991,6 +1054,7 @@ def api_create_reply(h, post_id):
     post = h.db.execute("SELECT id, user_id FROM posts WHERE id = ?", (int(post_id),)).fetchone()
     if not post:
         raise ApiError(404, "Post not found")
+    ensure_can_interact(h.db, user["id"], post["user_id"])
     data = h.read_json()
     body = clean_text(data.get("body"), MAX_REPLY_LEN, "Replies")
     with h.db:
@@ -1022,11 +1086,19 @@ def api_delete_reply(h, reply_id):
 
 
 def api_media(h, att_id):
-    """Public attachment file (anyone who can see the feed can see these)."""
-    row = h.db.execute("""SELECT a.name, b.sha256, b.mime, b.size FROM attachments a
+    """Attachment file. Post and reply files are public, like the feed.
+    Files sent in a direct message open only for its sender and recipient."""
+    row = h.db.execute("""SELECT a.name, a.message_id, b.sha256, b.mime, b.size FROM attachments a
                           JOIN blobs b ON b.id = a.blob_id WHERE a.id = ?""", (int(att_id),)).fetchone()
     if not row:
         raise ApiError(404, "Attachment not found")
+    if row["message_id"] is not None:
+        uid = h.uid()
+        allowed = uid and h.db.execute(
+            "SELECT 1 FROM messages WHERE id = ? AND (sender_id = ? OR recipient_id = ?)",
+            (row["message_id"], uid, uid)).fetchone()
+        if not allowed:   # same answer as a missing file, so ids reveal nothing
+            raise ApiError(404, "Attachment not found")
     h.send_file(blob_path(row["sha256"]), row["mime"], row["name"],
                 "download" in h.query, row["size"])
 
@@ -1065,6 +1137,7 @@ def api_profile(h, username):
     one = lambda sql: h.db.execute(sql, (user["id"],)).fetchone()[0]
     following = h.db.execute("SELECT 1 FROM follows WHERE follower_id = ? AND followee_id = ?",
                              (uid, user["id"])).fetchone() is not None
+    rel = lambda sql: h.db.execute(sql, (uid, user["id"])).fetchone() is not None
     h.send_json({"user": {
         "username": user["username"], "joined": user["created_at"],
         "bio": user["bio"], "avatar": avatar_url(user["avatar"]),
@@ -1072,6 +1145,9 @@ def api_profile(h, username):
         "follower_count": one("SELECT COUNT(*) FROM follows WHERE followee_id = ?"),
         "following_count": one("SELECT COUNT(*) FROM follows WHERE follower_id = ?"),
         "is_me": user["id"] == uid, "followed_by_me": following,
+        "blocked_by_me": rel("SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?"),
+        "blocks_me": rel("SELECT 1 FROM blocks WHERE blocked_id = ? AND blocker_id = ?"),
+        "muted_by_me": rel("SELECT 1 FROM mutes WHERE muter_id = ? AND muted_id = ?"),
     }})
 
 
@@ -1104,6 +1180,11 @@ def api_toggle_follow(h, username):
     if user["id"] == me["id"]:
         raise ApiError(400, "You can't follow yourself")
     with h.db:
+        if blocked_between(h.db, me["id"], user["id"]):
+            # unfollowing is always allowed; following is not
+            if not h.db.execute("SELECT 1 FROM follows WHERE follower_id = ? AND followee_id = ?",
+                                (me["id"], user["id"])).fetchone():
+                raise ApiError(403, "You can't interact with this account")
         following = h.db.execute("DELETE FROM follows WHERE follower_id = ? AND followee_id = ?",
                                  (me["id"], user["id"])).rowcount == 0
         if following:
@@ -1117,6 +1198,57 @@ def api_toggle_follow(h, username):
     h.send_json({"followed_by_me": following, "follower_count": count})
 
 
+def api_toggle_block(h, username):
+    me = h.require_user()
+    user = find_user(h, username)
+    if user["id"] == me["id"]:
+        raise ApiError(400, "You can't block yourself")
+    with h.db:
+        blocked = h.db.execute("DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?",
+                               (me["id"], user["id"])).rowcount == 0
+        if blocked:
+            h.db.execute("INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+                         (me["id"], user["id"], int(time.time())))
+            # a block also ends following in both directions
+            h.db.execute("DELETE FROM follows WHERE (follower_id = ? AND followee_id = ?) "
+                         "OR (follower_id = ? AND followee_id = ?)",
+                         (me["id"], user["id"], user["id"], me["id"]))
+    h.send_json({"blocked_by_me": blocked})
+
+
+def api_toggle_mute(h, username):
+    me = h.require_user()
+    user = find_user(h, username)
+    if user["id"] == me["id"]:
+        raise ApiError(400, "You can't mute yourself")
+    with h.db:
+        muted = h.db.execute("DELETE FROM mutes WHERE muter_id = ? AND muted_id = ?",
+                             (me["id"], user["id"])).rowcount == 0
+        if muted:
+            h.db.execute("INSERT INTO mutes (muter_id, muted_id, created_at) VALUES (?, ?, ?)",
+                         (me["id"], user["id"], int(time.time())))
+    h.send_json({"muted_by_me": muted})
+
+
+def api_my_relations(h):
+    """Accounts you've blocked or muted, for Settings."""
+    me = h.require_user()
+    def people(sql):
+        return [{"username": r["username"], "avatar": avatar_url(r["avatar"])}
+                for r in h.db.execute(sql, (me["id"],))]
+    h.send_json({
+        "blocked": people("SELECT u.username, u.avatar FROM blocks b JOIN users u ON u.id = b.blocked_id "
+                          "WHERE b.blocker_id = ? ORDER BY b.created_at DESC"),
+        "muted": people("SELECT u.username, u.avatar FROM mutes m JOIN users u ON u.id = m.muted_id "
+                        "WHERE m.muter_id = ? ORDER BY m.created_at DESC"),
+    })
+
+
+def hidden_actor_sql(col):
+    """Notifications and DM badges ignore people blocked either way or muted (3 params)."""
+    return not_blocked_sql(col) + " AND " + not_muted_sql(col)
+
+
 def api_notifications(h):
     user = h.require_user()
     rows = h.db.execute("""
@@ -1124,7 +1256,8 @@ def api_notifications(h):
                substr(p.body, 1, 140) AS snippet
         FROM notifications n JOIN users u ON u.id = n.actor_id
         LEFT JOIN posts p ON p.id = n.post_id
-        WHERE n.user_id = ? ORDER BY n.id DESC LIMIT 50""", (user["id"],)).fetchall()
+        WHERE n.user_id = ? AND """ + hidden_actor_sql("n.actor_id") + """
+        ORDER BY n.id DESC LIMIT 50""", (user["id"],) * 4).fetchall()
     h.send_json({"notifications": [{
         "id": r["id"], "type": r["type"], "post_id": r["post_id"], "created_at": r["created_at"],
         "read": bool(r["read"]), "actor": r["username"], "avatar": avatar_url(r["avatar"]),
@@ -1136,10 +1269,10 @@ def api_unread_count(h):
     user = h.current_user()
     count = messages = 0
     if user:
-        count = h.db.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND read = 0",
-                             (user["id"],)).fetchone()[0]
-        messages = h.db.execute("SELECT COUNT(*) FROM messages WHERE recipient_id = ? AND read_at IS NULL",
-                                (user["id"],)).fetchone()[0]
+        count = h.db.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND read = 0 AND "
+                             + hidden_actor_sql("actor_id"), (user["id"],) * 4).fetchone()[0]
+        messages = h.db.execute("SELECT COUNT(*) FROM messages WHERE recipient_id = ? AND read_at IS NULL "
+                                "AND " + hidden_actor_sql("sender_id"), (user["id"],) * 4).fetchone()[0]
     h.send_json({"count": count, "messages": messages})
 
 
@@ -1154,9 +1287,14 @@ def api_mark_read(h):
 # Direct messages
 # ======================================================================
 
-def message_dict(r, uid):
+def message_dict(r, uid, attachments=()):
     return {"id": r["id"], "body": r["body"], "created_at": r["created_at"],
-            "mine": r["sender_id"] == uid}
+            "mine": r["sender_id"] == uid, "attachments": list(attachments)}
+
+
+def messages_json(db, rows, uid):
+    atts = attachments_for(db, "message_id", [r["id"] for r in rows])
+    return [message_dict(r, uid, atts[r["id"]]) for r in rows]
 
 
 def api_inbox(h):
@@ -1171,12 +1309,19 @@ def api_inbox(h):
             SELECT other, MAX(id) AS last_id, SUM(unread) AS unread FROM mine GROUP BY other
         )
         SELECT c.other, c.unread, u.username, u.avatar,
-               m.id, m.body, m.created_at, m.sender_id
+               m.id, m.body, m.created_at, m.sender_id,
+               (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS files,
+               EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = :me AND b.blocked_id = c.other)
+                                               OR (b.blocker_id = c.other AND b.blocked_id = :me)) AS blocked,
+               EXISTS (SELECT 1 FROM mutes x WHERE x.muter_id = :me AND x.muted_id = c.other) AS muted
         FROM convo c JOIN users u ON u.id = c.other JOIN messages m ON m.id = c.last_id
         ORDER BY c.last_id DESC LIMIT 100""", {"me": me["id"]}).fetchall()
     h.send_json({"conversations": [{
-        "username": r["username"], "avatar": avatar_url(r["avatar"]), "unread": r["unread"],
-        "last": {**message_dict(r, me["id"]), "body": r["body"][:140]},
+        "username": r["username"], "avatar": avatar_url(r["avatar"]),
+        # muted and blocked conversations never count as unread
+        "unread": 0 if (r["muted"] or r["blocked"]) else r["unread"],
+        "muted": bool(r["muted"]), "blocked": bool(r["blocked"]),
+        "last": {**message_dict(r, me["id"]), "body": r["body"][:140], "files": r["files"]},
     } for r in rows]})
 
 
@@ -1203,10 +1348,14 @@ def api_thread(h, username):
                      "AND read_at IS NULL", (int(time.time()), other["id"], me["id"]))
     seen = h.db.execute("SELECT MAX(id) FROM messages WHERE sender_id = ? AND recipient_id = ? "
                         "AND read_at IS NOT NULL", (me["id"], other["id"])).fetchone()[0]
+    rel = lambda sql: h.db.execute(sql, (me["id"], other["id"])).fetchone() is not None
     h.send_json({
         "user": {"username": other["username"], "avatar": avatar_url(other["avatar"]),
-                 "is_me": other["id"] == me["id"]},
-        "messages": [message_dict(r, me["id"]) for r in rows],
+                 "is_me": other["id"] == me["id"],
+                 "blocked_by_me": rel("SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?"),
+                 "blocks_me": rel("SELECT 1 FROM blocks WHERE blocked_id = ? AND blocker_id = ?"),
+                 "muted_by_me": rel("SELECT 1 FROM mutes WHERE muter_id = ? AND muted_id = ?")},
+        "messages": messages_json(h.db, rows, me["id"]),
         "has_more": has_more, "seen_upto": seen or 0,
     })
 
@@ -1216,14 +1365,18 @@ def api_send_message(h, username):
     other = find_user(h, username)
     if other["id"] == me["id"]:
         raise ApiError(400, "You can't message yourself")
-    body = clean_text(h.read_json().get("body"), MAX_MESSAGE_LEN, "Messages")
-    if not body:
-        raise ApiError(400, "Write a message first")
+    ensure_can_interact(h.db, me["id"], other["id"])
+    data = h.read_json()
+    body = clean_text(data.get("body"), MAX_MESSAGE_LEN, "Messages")
     with h.db:
+        items = drive_files_for_attaching(h.db, me["id"], data.get("attachments"))
+        if not body and not items:
+            raise ApiError(400, "Write a message or attach a file")
         msg_id = h.db.execute("INSERT INTO messages (sender_id, recipient_id, body, created_at) "
                               "VALUES (?, ?, ?, ?)", (me["id"], other["id"], body, int(time.time()))).lastrowid
+        add_attachments(h.db, "message_id", msg_id, items)
     row = h.db.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
-    h.send_json({"message": message_dict(row, me["id"])}, 201)
+    h.send_json({"message": messages_json(h.db, [row], me["id"])[0]}, 201)
 
 
 # ======================================================================
@@ -1469,6 +1622,9 @@ ROUTES = [
     ("GET",    r"/api/search",                      api_search_people),
     ("GET",    r"/api/users/(\w{1,20})",            api_profile),
     ("POST",   r"/api/users/(\w{1,20})/follow",     api_toggle_follow),
+    ("POST",   r"/api/users/(\w{1,20})/block",      api_toggle_block),
+    ("POST",   r"/api/users/(\w{1,20})/mute",       api_toggle_mute),
+    ("GET",    r"/api/me/relations",                api_my_relations),
     ("GET",    r"/api/notifications",               api_notifications),
     ("GET",    r"/api/notifications/unread",        api_unread_count),
     ("POST",   r"/api/notifications/read",          api_mark_read),

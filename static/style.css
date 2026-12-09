@@ -297,6 +297,23 @@ button.wide { width: 100%; margin: 4px 0 24px; }
 .dm-form textarea { margin: 0; flex: 1; max-height: 160px; resize: none; }
 #dm-error { padding: 0 12px 8px; }
 
+/* ---------- block / mute ---------- */
+.notice { background: var(--soft); border-radius: 10px; padding: 8px 12px; margin: 10px 0 0; font-size: 14px; }
+.profile-actions { display: flex; gap: 8px; margin: 8px 0 0 -6px; }
+.relation { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); }
+.relation a { font-weight: 600; }
+.relation .grow { min-width: 0; }
+.convo .flag { font-size: 12px; color: var(--muted); }
+.dm-notice { margin: 0 10px 10px; }
+.dm-files { max-width: 78%; }
+.dm-files .attachments { border-top: 0; margin-top: 2px; padding-top: 0; }
+.dm.mine .dm-files .media-row { justify-content: flex-end; }
+.dm-pending:empty { display: none; }
+.dm-pending { padding: 8px 10px 0; border-top: 1px solid var(--border); }
+.dm-pending .attachments { border-top: 0; margin: 0; padding: 0; }
+.dm-pending + .dm-form { border-top: 0; }
+.dm-attach { padding: 6px 4px; }
+
 /* ---------- settings ---------- */
 #settings-view .row { margin-bottom: 4px; }
 .danger-zone { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
