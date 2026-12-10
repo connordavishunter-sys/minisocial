@@ -77,6 +77,7 @@ The first shows which copy is running. The second follows the server's output.
 | `BACKUP_EVERY_HOURS=24` | How often to back up automatically. `0` turns it off. |
 | `BACKUP_KEEP=7` | How many backups to keep. |
 | `PORT=8000` | The port. Keep `HOST` at its default (`127.0.0.1`) so only the tunnel can reach it. |
+| `ACCESS_LOG=1` | Log every request (address, page, status) to the journal. Off by default, because the log would show who messages whom; the welcome screen tells members IP addresses aren't saved, so turn it on only briefly to debug something. Errors are always logged. |
 
 ## 4. Cloudflare Tunnel
 
@@ -163,6 +164,16 @@ copies elsewhere.
   person, or dismiss the report.
 - **Suspending** logs the person out, stops them logging in, and hides their posts,
   replies and profile. You can undo it from Admin → Users.
+- **Site rules:** every new account sees the rules once, on its first login, together with
+  what admins can see and how data is stored. They must press **I agree** (or log out) to
+  continue. Edit the rules in Admin → Site; the other two parts are written by the site
+  itself so they stay accurate. Members can reread everything from Settings, and visitors
+  from the link under the login box. Accounts that existed before this feature don't see the popup.
+- **Forgotten passwords:** the site doesn't send email, so in Admin → Users press
+  **Reset password** next to the person and send them the link privately (a text or chat
+  message). It works once, for 24 hours, and logs them out everywhere else. Making a new
+  link cancels the old one. For your own account, or another admin's, run
+  `python3 server.py reset-password NAME` on the laptop.
 - **Login protection:** after 10 wrong passwords in 15 minutes, from one visitor or for
   one username, logins pause for a while. Signups are limited to 5 an hour per visitor.
 - **Updating MiniSocial:** run `./update.sh` in the MiniSocial folder. With no downtime it:

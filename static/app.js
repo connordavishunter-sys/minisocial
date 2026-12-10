@@ -36,11 +36,15 @@ function icon(name) {
   return svg;
 }
 
+// Sent with every request; the server refuses changes without it, which stops
+// other websites from acting as you (they can't add this header).
+const SAME_SITE = { "X-Requested-With": "MiniSocial" };
+
 async function api(path, options = {}) {
-  const opts = { credentials: "same-origin", ...options };
+  const opts = { credentials: "same-origin", ...options, headers: { ...SAME_SITE, ...options.headers } };
   if (opts.json !== undefined) {
     opts.body = JSON.stringify(opts.json);
-    opts.headers = { "Content-Type": "application/json" };
+    opts.headers["Content-Type"] = "application/json";
     delete opts.json;
   }
   const res = await fetch(path, opts);
@@ -464,6 +468,7 @@ function uploadFile(file, parent, path, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/drive/upload?${new URLSearchParams({ parent: parent ?? "", path })}`);
+    xhr.setRequestHeader("X-Requested-With", SAME_SITE["X-Requested-With"]);
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
     xhr.onload = () => {
       let data = {};
@@ -774,7 +779,8 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "ArrowLeft") stepViewer(-1);
     else if (e.key === "ArrowRight") stepViewer(1);
   } else if (e.key === "Escape") {
-    if (!$("#text-editor").hidden) closeTextEditor();
+    if (!$("#welcome").hidden) { if (!$("#welcome").dataset.first) closeWelcome(); }
+    else if (!$("#text-editor").hidden) closeTextEditor();
     else if (!$("#picker").hidden) closePicker([]);
   }
 });
@@ -1240,7 +1246,7 @@ async function loadNotifications() {
 }
 
 function setMsg(id, text, ok) {
-  const m = $(id);
+  const m = typeof id === "string" ? $(id) : id;
   m.textContent = text;
   m.className = "msg " + (ok ? "ok" : "bad");
 }
@@ -1707,8 +1713,26 @@ async function adminUsers(body) {
       await api(`/api/admin/users/${encodeURIComponent(u.username)}`, { method: "PATCH", json });
       await adminUsers(body);
     };
+    const row = el("div", "admin-user", avatar(u.username, u.avatar, 36), info, btns);
     if (isMe) btns.append(el("span", "muted", "you"));
     else {
+      if (!u.is_admin && !u.suspended) {
+        btns.append(btn("Reset password", "secondary small", async () => {
+          if (!confirm(`Make a password reset link for @${u.username}?\n\nAnyone with the link can set a new ` +
+                       "password for this account, so only send it to them privately. Any earlier link stops working.")) return;
+          try {
+            const r = await api(`/api/admin/users/${encodeURIComponent(u.username)}/reset-link`, { method: "POST" });
+            const link = `${location.origin}/#/reset/${r.token}`;
+            const field = el("input", "mono");
+            Object.assign(field, { value: link, readOnly: true });
+            field.onfocus = () => field.select();
+            row.after(el("div", "reset-box",
+              el("p", null, `Send this to @${u.username} privately. It works once, for ${r.hours} hours, ` +
+                 "and logs them out everywhere else."),
+              el("div", "row", field, copyButton(link, "reset link"))));
+          } catch (err) { alert(err.message); }
+        }));
+      }
       if (!u.is_admin) {
         btns.append(u.suspended
           ? btn("Unsuspend", "secondary small", patch({ suspended: false }))
@@ -1722,7 +1746,7 @@ async function adminUsers(body) {
               `Make @${u.username} an admin? Admins can see reports, delete anything, suspend people and change site settings.`)));
       }
     }
-    card.append(el("div", "admin-user", avatar(u.username, u.avatar, 36), info, btns));
+    card.append(row);
   }
   if (!users.length) card.append(el("p", "muted", "No users match."));
   body.replaceChildren(card);
@@ -1730,10 +1754,10 @@ async function adminUsers(body) {
 
 const inviteLink = (code) => `${location.origin}/#/join/${code}`;
 
-function copyButton(text) {
+function copyButton(text, what = "invite link") {
   return btn("Copy link", "secondary small", async () => {
-    try { await navigator.clipboard.writeText(text); alert("Invite link copied."); }
-    catch { prompt("Copy this invite link:", text); }
+    try { await navigator.clipboard.writeText(text); alert(`The ${what} is copied.`); }
+    catch { prompt(`Copy this ${what}:`, text); }
   });
 }
 
@@ -1820,7 +1844,32 @@ async function adminSite(body) {
       : el("p", "muted", o.trust_proxy
         ? "TRUST_PROXY is on: visitor addresses and https come from your tunnel or proxy."
         : "TRUST_PROXY is off, which is right when the site is only used on this machine or your home network. Turn it on when you run MiniSocial behind a tunnel (see HOSTING.md)."));
-  body.replaceChildren(el("div", "card", stats), signup, backups, proxy);
+  const about = await api("/api/about");
+  const rulesBox = el("textarea", "rules-input");
+  Object.assign(rulesBox, { rows: 9, value: about.rules, maxLength: 4000 });
+  const rulesMsg = el("p", "msg");
+  const rules = el("div", "card", el("h3", null, "Site rules"),
+    el("p", "muted", "New members see these when they first log in, along with what admins can see and how data is " +
+      "stored (those parts are written for you and stay accurate). Formatting works: **bold**, lists starting with -. " +
+      "Changes don't show the popup again to people who already agreed."),
+    rulesBox,
+    el("div", "row",
+      btn("Save rules", "", async () => {
+        try {
+          const r = await api("/api/admin/settings", { method: "PATCH", json: { rules: rulesBox.value } });
+          rulesBox.value = r.rules;
+          setMsg(rulesMsg, "Saved.", true);
+        } catch (err) { setMsg(rulesMsg, err.message, false); }
+      }),
+      btn("Preview", "secondary", () => openWelcome(false)),
+      btn("Use the default", "link", async () => {
+        if (!confirm("Replace your rules with the default ones?")) return;
+        const r = await api("/api/admin/settings", { method: "PATCH", json: { rules: "" } });
+        rulesBox.value = r.rules;
+        setMsg(rulesMsg, "Back to the default rules.", true);
+      })),
+    rulesMsg);
+  body.replaceChildren(el("div", "card", stats), signup, rules, backups, proxy);
 }
 
 // ======================================================================
@@ -1930,18 +1979,142 @@ function renderUserbar() {
   const chats = withBadge(link("#/messages", icon("message-circle"), "Messages"), "dm-badge");
   const prof = link(profileLink(me.username), avatar(me.username, me.avatar, 26), "Your profile");
   const out = el("button", "secondary small", "Log out");
-  out.onclick = async () => {
-    await api("/api/logout", { method: "POST" });
-    me = null;
-    renderUserbar();
-    location.hash = "#/";
-    showView();
-  };
+  out.onclick = logOut;
   const admin = me.is_admin ? [withBadge(link("#/admin", icon("shield"), "Admin"), "admin-badge")] : [];
   bar.append(link("#/bookmarks", icon("bookmark"), "Bookmarks"), chats, link("#/drive", icon("folder"), "Drive"), bell, ...admin,
     link("#/settings", icon("settings"), "Settings"), prof, out);
   checkNotifications();
 }
+
+async function logOut() {
+  await api("/api/logout", { method: "POST" }).catch(() => {});
+  me = null;
+  closeWelcome();
+  renderUserbar();
+  location.hash = "#/";
+  showView();
+}
+
+// After logging in or signing up: a brand-new account sees the site rules first.
+function loggedIn(user) {
+  me = user;
+  renderUserbar();
+  if (me?.show_welcome) openWelcome(true);
+}
+
+// ======================================================================
+// Site rules and privacy: shown once on an account's first login, and from Settings
+// ======================================================================
+function aboutSections(a) {
+  const li = (...parts) => el("li", null, ...parts);
+  const at = (names) => names.map((n, i) => [i ? ", " : "", userLink(n)]).flat();
+  const span = a.backup_every_hours * a.backup_keep;
+  const howLong = span >= 48 ? `about ${Math.round(span / 24)} days` : `about ${Math.round(span)} hours`;
+  return [
+    el("h3", null, "Site rules"),
+    el("div", "rich", renderRich(a.rules)),
+
+    el("h3", null, "What admins can see"),
+    el("ul", null,
+      a.admins.length ? li("This site's admins: ", ...at(a.admins), ".") : null,
+      li("Everything members can see: posts, replies and profiles."),
+      li("The list of members: usernames, when each joined, who invited them and how many posts they have."),
+      li("Reports. When something is reported, admins see a saved copy of it. If someone reports a direct " +
+         "message you sent them, admins see that one message and the names of any files in it, not the rest of the conversation."),
+      li("Admins can remove posts and replies, and suspend accounts that break the rules."),
+      li(el("strong", null, "Direct messages and Drive files are private from other members, but they aren't end-to-end encrypted. "),
+         "They're stored on the computer that runs this site, so whoever runs it could technically read them. " +
+         "Don't share anything here you wouldn't want them to see.")),
+
+    el("h3", null, "How your data is stored"),
+    el("ul", null,
+      li("Everything (your account, posts, messages and files) is stored on one computer run by this site's admin, " +
+         "not by a big company." + (a.via_tunnel ? " Visitors reach it through a tunnel service that passes the traffic along." : "")),
+      li("Your password is stored scrambled (salted and hashed), so nobody can read it, admins included. " +
+         "If you forget it, an admin can give you a one-time link to choose a new one."),
+      li("The site uses one cookie, to keep you logged in. No ads, tracking or analytics, and nothing is loaded from other websites."),
+      li("Your IP address is only used for a short time, in memory, to slow down password guessing. It isn't saved."),
+      a.backup_every_hours > 0
+        ? li(`Backups are made every ${a.backup_every_hours} hours and the newest ${a.backup_keep} are kept, ` +
+             `so something you delete can stay in a backup for ${howLong} before it's gone for good.`)
+        : li("This site doesn't make automatic backups."),
+      li("Deleting a post, reply or message removes it from the site straight away. Deleting your account (in Settings) " +
+         "removes your profile, posts, replies, likes, Drive files and every direct message you sent or received.")),
+  ];
+}
+
+// first = true: a new account must agree (or log out) before using the site.
+async function openWelcome(first) {
+  const box = $("#welcome");
+  $("#welcome-title").textContent = first ? `Welcome${me ? ", @" + me.username : ""}!` : "Site rules and privacy";
+  $("#welcome-intro").textContent = first
+    ? "Before you start, please read how this site works. It only takes a minute." : "";
+  $("#welcome-intro").hidden = !first;
+  $("#welcome-ok").textContent = first ? "I agree" : "Close";
+  $("#welcome-logout").hidden = !first || !me;
+  box.dataset.first = first ? "1" : "";
+  $("#welcome-body").replaceChildren(el("p", "muted", "Loading…"));
+  box.hidden = false;
+  $("#welcome-ok").focus();
+  try {
+    const about = await api("/api/about");
+    $("#welcome-body").replaceChildren(...aboutSections(about));
+    $(".modal", box).scrollTop = 0;
+  } catch (err) {
+    $("#welcome-body").replaceChildren(el("p", "error", err.message));
+  }
+}
+
+function closeWelcome() { $("#welcome").hidden = true; }
+
+$("#welcome-ok").onclick = async () => {
+  if ($("#welcome").dataset.first && me) {
+    try {
+      await api("/api/me/welcomed", { method: "POST" });
+      me.show_welcome = false;
+    } catch (err) { return alert(err.message); }
+  }
+  closeWelcome();
+};
+$("#welcome-logout").onclick = logOut;
+$("#welcome").addEventListener("click", (e) => {   // a click outside closes it, except the first time
+  if (e.target.id === "welcome" && !$("#welcome").dataset.first) closeWelcome();
+});
+$("#auth-rules").onclick = () => openWelcome(false);
+$("#settings-rules").onclick = () => openWelcome(false);
+
+// ======================================================================
+// Password reset links (#/reset/TOKEN), made by an admin
+// ======================================================================
+async function openReset(token) {
+  const who = $("#reset-who"), form = $("#reset-form"), err = $("#reset-error");
+  who.textContent = "Checking your link…";
+  form.hidden = true;
+  err.textContent = "";
+  try {
+    const { username } = await api(`/api/reset/${encodeURIComponent(token)}`);
+    who.replaceChildren("Set a new password for ", el("strong", null, "@" + username),
+      ". You'll be logged out everywhere else.");
+    form.hidden = false;
+    form.elements.password.focus();
+  } catch (e) {
+    who.textContent = "";
+    err.textContent = e.message;
+  }
+}
+
+$("#reset-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target.elements, err = $("#reset-error");
+  err.textContent = "";
+  if (f.password.value !== f.confirm.value) return (err.textContent = "The two passwords don't match.");
+  try {
+    const data = await api("/api/reset", { method: "POST", json: { token: view.token, password: f.password.value } });
+    e.target.reset();
+    location.hash = "#/";      // the link is used up; don't leave it in the address bar
+    loggedIn(data.user);
+  } catch (ex) { err.textContent = ex.message; }
+});
 
 // The login box: explains how signing up works on this site.
 async function loadConfig() {
@@ -1975,9 +2148,8 @@ $("#auth-form").addEventListener("submit", async (e) => {
       method: "POST",
       json: { username: f.username.value, password: f.password.value, invite: f.invite.value.trim() },
     });
-    me = data.user;
     e.target.reset();
-    renderUserbar();
+    loggedIn(data.user);
     if (location.hash.startsWith("#/join/")) location.hash = "#/";
     showView();
   } catch (err) {
@@ -2000,6 +2172,7 @@ function parseRoute() {
   if (h === "messages") return { name: "inbox" };
   if ((m = h.match(/^admin(?:\/(users|invites|site))?$/))) return { name: "admin", tab: m[1] || "reports" };
   if ((m = h.match(/^join\/([\w-]{1,40})$/))) return { name: "join", code: m[1] };
+  if ((m = h.match(/^reset\/([\w-]{20,60})$/))) return { name: "reset", token: m[1] };
   if ((m = h.match(/^search(?:\/(.*))?$/))) {
     let q = "";
     try { q = decodeURIComponent(m[1] || ""); } catch { /* bad link: empty search */ }
@@ -2028,10 +2201,15 @@ function showView() {
     $("#auth-note").hidden = false;
     setTimeout(() => f.username.focus());
   }
-  $("#auth").hidden = !!me;
+  $("#auth").hidden = !!me || view.name === "reset";
   for (const id of ["#feed-view", "#notifications-view", "#settings-view", "#drive-view", "#inbox-view",
-    "#thread-view", "#admin-view"]) $(id).hidden = true;
+    "#thread-view", "#admin-view", "#reset-view"]) $(id).hidden = true;
   window.scrollTo(0, 0);
+  if (view.name === "reset") {
+    $("#reset-view").hidden = false;
+    openReset(view.token);
+    return;
+  }
   if ((needsLogin || view.name === "join") && !me) return;   // only the login form
 
   if (view.name === "admin") {
@@ -2091,7 +2269,6 @@ window.addEventListener("hashchange", showView);
 // ---------- Start ----------
 (async () => {
   const [data] = await Promise.all([api("/api/me").catch(() => ({ user: null })), loadConfig()]);
-  me = data.user;
-  renderUserbar();
+  loggedIn(data.user);
   showView();
 })();

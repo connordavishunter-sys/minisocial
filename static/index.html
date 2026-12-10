@@ -5,13 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MiniSocial</title>
   <link rel="stylesheet" href="/static/style.css">
-  <script>
-    // Apply the saved theme before the page draws, so it never flashes the wrong colours.
-    try {
-      const t = localStorage.getItem("theme");
-      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
-    } catch (e) {}
-  </script>
+  <script src="/static/boot.js"></script>
 </head>
 <body>
   <header>
@@ -32,7 +26,21 @@
           <button type="submit" data-mode="signup" class="secondary">Sign up</button>
         </div>
         <p class="error" id="auth-error"></p>
+        <p class="muted small-print">Forgot your password? Ask the site admin for a reset link.
+          <button type="button" class="link" id="auth-rules">Site rules and privacy</button></p>
       </form>
+    </section>
+
+    <!-- A one-time link from an admin: choose a new password -->
+    <section id="reset-view" class="card" hidden>
+      <h2>Choose a new password</h2>
+      <p class="muted" id="reset-who">Checking your link…</p>
+      <form id="reset-form" hidden>
+        <input type="password" name="password" placeholder="New password (6+ characters)" autocomplete="new-password" required>
+        <input type="password" name="confirm" placeholder="Repeat new password" autocomplete="new-password" required>
+        <div class="row"><button type="submit">Save and log in</button></div>
+      </form>
+      <p class="error" id="reset-error"></p>
     </section>
 
     <!-- ===== Feeds: everyone, following, profile, hashtag, single post ===== -->
@@ -207,6 +215,12 @@
       </div>
 
       <div class="card">
+        <h3>Site rules and privacy</h3>
+        <p class="muted">The rules you agreed to, what admins can see, and how your data is stored.</p>
+        <div class="row"><button type="button" class="secondary" id="settings-rules">Read them again</button></div>
+      </div>
+
+      <div class="card">
         <h3>Change password</h3>
         <form id="password-form">
           <input type="password" name="current" placeholder="Current password" autocomplete="current-password" required>
@@ -249,6 +263,19 @@
   </div>
 
   <!-- ===== Drive picker (for attachments) ===== -->
+  <!-- Site rules: shown once when a new account first logs in, and from Settings -->
+  <div id="welcome" class="overlay modal-overlay" hidden>
+    <div class="modal welcome" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+      <h2 id="welcome-title">Welcome!</h2>
+      <p class="muted" id="welcome-intro"></p>
+      <div id="welcome-body"></div>
+      <div class="row modal-foot">
+        <button type="button" class="secondary" id="welcome-logout">Log out</button>
+        <button type="button" id="welcome-ok">I agree</button>
+      </div>
+    </div>
+  </div>
+
   <div id="picker" class="overlay modal-overlay" hidden>
     <div class="modal">
       <div class="row modal-head">

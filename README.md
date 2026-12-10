@@ -20,6 +20,7 @@ Other commands:
 python3 server.py backup             # save a backup now
 python3 server.py invite             # print a new invite code
 python3 server.py make-admin NAME    # give someone the admin role
+python3 server.py reset-password NAME   # print a one-time link to set a new password
 ```
 
 Once it runs as a service (HOSTING.md), `./update.sh` pulls the latest code from GitHub
@@ -48,15 +49,21 @@ Requires Python 3.8+.
 
 ### Running the site
 - Sign up by invite link (default), open to anyone, or closed. Set it in Admin (the shield icon)
-- Admin page: handle reports, suspend or unsuspend accounts, grant admin, create and revoke invites
+- Admin page: handle reports, suspend or unsuspend accounts, grant admin, create and revoke invites,
+  make one-time password reset links, edit the site rules
+- New accounts see the site rules, what admins can see and how data is stored on their first login,
+  and must agree before continuing
 - Members can report posts, replies, direct messages and accounts
 - Login protection: repeated wrong passwords pause logins per visitor and per username; signups are rate limited
 - Automatic backups (database, files and avatars) every 24 h, keeping 7. Set `BACKUP_DIR` to another disk
+- Security: a strict Content-Security-Policy (only the site's own scripts), no framing by other sites,
+  a same-site check on every change, uploads that can't run in the browser, idle connections closed
+  after 60 s, and no per-request logging unless `ACCESS_LOG=1`
 
 ## Files
 
 - `server.py`: the whole backend
-- `static/`: `index.html`, `style.css`, `app.js`
+- `static/`: `index.html`, `style.css`, `app.js`, `boot.js` (applies the theme before the page draws), `icons.svg`
 - `HOSTING.md`: going online with Cloudflare Tunnel, auto-start, backups and restoring
 - `update.sh`: sets up the services and updates the site with no downtime
 - `social.db`, `uploads/` and `backups/` are created when the site runs (not committed)

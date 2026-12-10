@@ -471,3 +471,17 @@ button.link { gap: 5px; }
 .modal-head h3 { margin: 0; }
 .modal-foot { justify-content: space-between; margin-top: 12px; }
 #picker .drive-list { max-height: 50vh; overflow: auto; }
+.modal.welcome { width: min(620px, 100%); padding: 20px 22px; }
+.modal.welcome h2 { margin: 0 0 4px; }
+.modal.welcome h3 { margin: 18px 0 6px; font-size: 16px; }
+.modal.welcome ul { margin: 0; padding-left: 20px; }
+.modal.welcome li { margin: 5px 0; line-height: 1.45; }
+.modal.welcome .modal-foot { position: sticky; bottom: -20px; background: var(--card);
+  margin: 16px -22px -20px; padding: 12px 22px; border-top: 1px solid var(--border); }
+#welcome { z-index: 40; }
+.small-print { font-size: 13px; margin: 10px 0 0; }
+.small-print .link { font-size: 13px; padding: 0; }
+.reset-box { margin: -4px 0 10px 48px; padding: 10px 12px; border-radius: 10px; background: var(--soft); font-size: 14px; }
+.reset-box p { margin: 0 0 8px; }
+.reset-box .row input { flex: 1; margin: 0; font-size: 12px; }
+.rules-input { width: 100%; font-size: 14px; }

@@ -43,6 +43,11 @@ PORT = int(os.environ.get("PORT", "8000"))
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "") == "1"
 # Let a second copy listen on the same port while updating (update.sh sets this).
 REUSE_PORT = os.environ.get("REUSE_PORT", "") == "1"
+# Log every request (address, page, status)? Off by default for members' privacy:
+# the log would show who messages whom. Errors are always logged.
+ACCESS_LOG = os.environ.get("ACCESS_LOG", "") == "1"
+RESET_LINK_HOURS = 24      # how long an admin's password-reset link works
+MAX_RULES_LEN = 4000
 DRAIN_SECONDS = 60          # on stop, how long to wait for requests in progress (e.g. uploads)
 
 # ---- Backups ----------------------------------------------------------------
@@ -85,7 +90,15 @@ CREATE TABLE IF NOT EXISTS users (
     avatar     TEXT,
     is_admin     INTEGER NOT NULL DEFAULT 0,
     suspended_at INTEGER,                  -- set by an admin; the account can't log in
-    invited_by   INTEGER REFERENCES users(id) ON DELETE SET NULL
+    invited_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    welcomed_at  INTEGER                   -- when they accepted the site rules (first login)
+);
+-- One-time links an admin makes for someone who forgot their password.
+CREATE TABLE IF NOT EXISTS password_resets (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    expires_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
@@ -417,6 +430,10 @@ def init_db():
     post_cols = columns(conn, "posts")
     if "edited_at" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN edited_at INTEGER")
+    if "welcomed_at" not in columns(conn, "users"):
+        conn.execute("ALTER TABLE users ADD COLUMN welcomed_at INTEGER")
+        # Accounts that already exist have logged in before: only new ones see the welcome.
+        conn.execute("UPDATE users SET welcomed_at = created_at")
     message_cols = columns(conn, "messages")
     for col in ("edited_at", "deleted_at"):
         if col not in message_cols:
@@ -577,8 +594,18 @@ def avatar_url(name):
 # Request handler
 # ======================================================================
 
+# What the page may load: only this site's own scripts, styles, images and media.
+# Blocks injected scripts, inline event handlers and form posts to other sites.
+PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+            "media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+            "form-action 'self'; frame-ancestors 'none'")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MiniSocial/3.0"
+    # A connection that sends nothing for this long is closed, so idle or very slow
+    # visitors can't hold server threads forever. (Per read: big uploads are fine.)
+    timeout = 60
 
     def do_GET(self):
         self.dispatch("GET")
@@ -595,11 +622,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.dispatch("DELETE")
 
+    def log_request(self, code="-", size="-"):
+        if ACCESS_LOG or (isinstance(code, int) and code >= 500):
+            super().log_request(code, size)
+
+    def end_headers(self):
+        # On every response: never shown inside another site's frame, and no
+        # page addresses leak to other sites.
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        super().end_headers()
+
     def dispatch(self, method):
         url = urlparse(self.path)
         self.query = parse_qs(url.query)
         self.db = connect()
         try:
+            # Changes must come from this site's own page: other sites can't add
+            # this header without the browser asking us first (and we never agree).
+            if method != "GET" and self.headers.get("X-Requested-With") != "MiniSocial":
+                raise ApiError(403, "Request refused (it didn't come from this site)")
             for route_method, pattern, func in ROUTES:
                 if route_method == method:
                     match = re.fullmatch(pattern, url.path)
@@ -652,8 +697,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-cache")
+        if full.endswith(".html"):
+            self.send_header("Content-Security-Policy", PAGE_CSP)
         self.end_headers()
         self.wfile.write(data)
 
@@ -695,7 +741,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Disposition",
                          f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}")
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
         self.send_header("Cache-Control", "private, max-age=300")
         if status == 206:
@@ -713,8 +758,22 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- request bodies ------------------------------------------------
 
+    def body_length(self, required=False):
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            if required:
+                raise ApiError(411, "Missing Content-Length")
+            return 0
+        try:
+            length = int(raw)
+        except ValueError:
+            raise ApiError(400, "Bad Content-Length")
+        if length < 0:
+            raise ApiError(400, "Bad Content-Length")
+        return length
+
     def read_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self.body_length()
         if length > MAX_JSON:
             raise ApiError(413, "Request too large")
         try:
@@ -727,9 +786,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def receive_upload(self, max_size, space_left=None):
         """Stream the raw request body to a temp file. Returns (tmp, sha, size, head)."""
-        if self.headers.get("Content-Length") is None:
-            raise ApiError(411, "Missing Content-Length")
-        length = int(self.headers["Content-Length"])
+        length = self.body_length(required=True)
         if length > max_size:
             raise ApiError(413, f"File too large (max {max_size // MB} MB)")
         if space_left is not None and length > space_left:
@@ -783,7 +840,7 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             return None
         return self.db.execute(
-            """SELECT u.id, u.username, u.bio, u.avatar, u.pw_hash, u.is_admin
+            """SELECT u.id, u.username, u.bio, u.avatar, u.pw_hash, u.is_admin, u.welcomed_at
                FROM sessions s JOIN users u ON u.id = s.user_id
                WHERE s.token_hash = ? AND s.expires_at > ? AND u.suspended_at IS NULL""",
             (token_hash(token), int(time.time()))).fetchone()
@@ -811,7 +868,7 @@ class Handler(BaseHTTPRequestHandler):
             self.db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
             self.db.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
                             (token_hash(token), user_id, now + SESSION_SECONDS))
-        user = self.db.execute("SELECT id, username, bio, avatar, is_admin FROM users WHERE id = ?",
+        user = self.db.execute("SELECT id, username, bio, avatar, is_admin, welcomed_at FROM users WHERE id = ?",
                                (user_id,)).fetchone()
         self.send_json({"user": me_dict(user)}, headers=[("Set-Cookie",
             f"{COOKIE}={token}{self.cookie_attrs()}; Max-Age={SESSION_SECONDS}")])
@@ -832,12 +889,114 @@ CLEAR_COOKIE = ("Set-Cookie", f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-A
 
 def me_dict(user):
     return {"id": user["id"], "username": user["username"], "bio": user["bio"],
-            "avatar": avatar_url(user["avatar"]), "is_admin": bool(user["is_admin"])}
+            "avatar": avatar_url(user["avatar"]), "is_admin": bool(user["is_admin"]),
+            # never accepted the rules: show them before anything else
+            "show_welcome": "welcomed_at" in user.keys() and user["welcomed_at"] is None}
 
 
 def api_me(h):
     user = h.current_user()
     h.send_json({"user": me_dict(user) if user else None})
+
+
+DEFAULT_RULES = """This is a small, invite-only space for people who know each other. Post what you'd \
+share with friends: thoughts, photos, links and files, as long as it follows these rules.
+
+- **Be kind.** No harassment, bullying, threats or hate.
+- **Keep it legal.** Nothing illegal, and no sharing other people's private information or photos without their OK.
+- **No spam** or advertising.
+- **Respect privacy.** What's said in direct messages stays there unless the other person agrees.
+- **Report, don't retaliate.** If something's wrong, press Report and an admin will look at it.
+
+Breaking these rules can get posts removed or an account suspended."""
+
+
+def api_about(h):
+    """The site rules plus the facts the welcome screen explains (public, so people
+    can read them before signing up)."""
+    admins = [r[0] for r in h.db.execute(
+        "SELECT username FROM users WHERE is_admin = 1 AND suspended_at IS NULL ORDER BY id")]
+    h.send_json({
+        "rules": get_setting(h.db, "rules", DEFAULT_RULES),
+        "admins": admins,
+        "backup_every_hours": BACKUP_EVERY_HOURS, "backup_keep": BACKUP_KEEP,
+        "via_tunnel": TRUST_PROXY,
+    })
+
+
+def api_welcomed(h):
+    user = h.require_user()
+    with h.db:
+        h.db.execute("UPDATE users SET welcomed_at = ? WHERE id = ? AND welcomed_at IS NULL",
+                     (int(time.time()), user["id"]))
+    h.send_json({"ok": True})
+
+
+# ---- password reset links (no email: the admin passes the link on) ----
+
+def new_reset_link(db, user_id, admin_id):
+    token = secrets.token_urlsafe(32)
+    with db:
+        db.execute("DELETE FROM password_resets WHERE user_id = ? OR expires_at <= ?", (user_id, int(time.time())))
+        db.execute("INSERT INTO password_resets (token_hash, user_id, created_by, expires_at) VALUES (?, ?, ?, ?)",
+                   (token_hash(token), user_id, admin_id, int(time.time()) + RESET_LINK_HOURS * 3600))
+    return token
+
+
+def reset_target(h, token):
+    """The account a reset token is for, or a 404 (counted like a wrong password)."""
+    row = h.db.execute(
+        "SELECT u.id, u.username, u.suspended_at FROM password_resets r JOIN users u ON u.id = r.user_id "
+        "WHERE r.token_hash = ? AND r.expires_at > ?", (token_hash(str(token)), int(time.time()))).fetchone()
+    if not row:
+        ip = h.client_ip()
+        if ip:
+            limits.hit(("login-ip", ip))
+        raise ApiError(404, "This reset link doesn't work any more. Ask the admin for a new one.")
+    if row["suspended_at"]:
+        raise ApiError(403, "This account has been suspended by an admin")
+    return row
+
+
+def check_reset_rate(h):
+    ip = h.client_ip()
+    wait = ip and limits.wait_seconds(("login-ip", ip), LOGIN_FAILS_PER_IP, LOGIN_WINDOW)
+    if wait:
+        raise too_many(wait)
+
+
+def api_reset_info(h, token):
+    check_reset_rate(h)
+    h.send_json({"username": reset_target(h, token)["username"]})
+
+
+def api_reset_password(h):
+    check_reset_rate(h)
+    data = h.read_json()
+    user = reset_target(h, data.get("token", ""))
+    password = str(data.get("password", ""))
+    if len(password) < 6:
+        raise ApiError(400, "Password must be at least 6 characters")
+    with h.db:
+        h.db.execute("UPDATE users SET pw_hash = ? WHERE id = ?", (hash_password(password), user["id"]))
+        h.db.execute("DELETE FROM password_resets WHERE user_id = ?", (user["id"],))
+        h.db.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))   # log out everywhere
+    limits.clear(("login-user", user["username"].lower()))
+    h.start_session(user["id"])
+
+
+def api_admin_reset_link(h, username):
+    admin = h.require_admin()
+    user = find_user(h, username)
+    if user["id"] == admin["id"]:
+        raise ApiError(400, "Change your own password in Settings")
+    if user["is_admin"]:
+        raise ApiError(400, "Admins can't reset another admin's password here. "
+                            "Use: python3 server.py reset-password NAME")
+    if user["suspended_at"]:
+        raise ApiError(400, "Unsuspend the account first")
+    token = new_reset_link(h.db, user["id"], admin["id"])
+    h.send_json({"token": token, "hours": RESET_LINK_HOURS}, 201)
 
 
 def api_config(h):
@@ -1871,12 +2030,20 @@ def api_admin_overview(h):
 
 def api_admin_settings(h):
     h.require_admin()
-    mode = str(h.read_json().get("signup_mode", ""))
-    if mode not in SIGNUP_MODES:
-        raise ApiError(400, "Signup mode must be open, invite or closed")
+    data = h.read_json()
     with h.db:
-        set_setting(h.db, "signup_mode", mode)
-    h.send_json({"signup_mode": mode})
+        if "signup_mode" in data:
+            mode = str(data["signup_mode"])
+            if mode not in SIGNUP_MODES:
+                raise ApiError(400, "Signup mode must be open, invite or closed")
+            set_setting(h.db, "signup_mode", mode)
+        if "rules" in data:
+            rules = clean_text(data["rules"], MAX_RULES_LEN, "Rules")
+            if rules and rules != DEFAULT_RULES:
+                set_setting(h.db, "rules", rules)
+            else:       # empty means "back to the default"
+                h.db.execute("DELETE FROM settings WHERE key = 'rules'")
+    h.send_json({"signup_mode": signup_mode(h.db), "rules": get_setting(h.db, "rules", DEFAULT_RULES)})
 
 
 def api_admin_backup(h):
@@ -2218,6 +2385,10 @@ ROUTES = [
     ("POST",   r"/api/me/password",                 api_change_password),
     ("POST",   r"/api/me/delete",                   api_delete_account),
     ("GET",    r"/api/config",                      api_config),
+    ("GET",    r"/api/about",                       api_about),
+    ("POST",   r"/api/me/welcomed",                 api_welcomed),
+    ("GET",    r"/api/reset/([\w-]{20,60})",         api_reset_info),
+    ("POST",   r"/api/reset",                       api_reset_password),
     ("POST",   r"/api/signup",                      api_signup),
     ("POST",   r"/api/login",                       api_login),
     ("POST",   r"/api/logout",                      api_logout),
@@ -2256,6 +2427,7 @@ ROUTES = [
     ("POST",   r"/api/admin/reports/(\d+)",         api_admin_resolve),
     ("GET",    r"/api/admin/users",                 api_admin_users),
     ("PATCH",  r"/api/admin/users/(\w{1,20})",      api_admin_update_user),
+    ("POST",   r"/api/admin/users/(\w{1,20})/reset-link", api_admin_reset_link),
     ("GET",    r"/api/admin/invites",               api_admin_invites),
     ("POST",   r"/api/admin/invites",               api_admin_create_invite),
     ("DELETE", r"/api/admin/invites/([\w-]{1,40})", api_admin_revoke_invite),
@@ -2275,6 +2447,7 @@ USAGE = """Usage:
   python3 server.py backup              save a backup now
   python3 server.py invite [USES]       print a new invite link (default: single use)
   python3 server.py make-admin NAME     give NAME the admin role
+  python3 server.py reset-password NAME print a one-time link to set a new password
 """
 
 
@@ -2293,6 +2466,14 @@ def cli(args):
                               (args[1],)).rowcount:
                 sys.exit(f"No user called {args[1]}")
         print(f"@{args[1]} is now an admin")
+    elif args[0] == "reset-password" and len(args) == 2:
+        row = db.execute("SELECT id FROM users WHERE username = ?", (args[1],)).fetchone()
+        if not row:
+            sys.exit(f"No user called {args[1]}")
+        token = new_reset_link(db, row["id"], None)
+        print(f"Reset link for @{args[1]} (works once, for {RESET_LINK_HOURS} hours):\n"
+              f"<your site address>/#/reset/{token}\n"
+              f"On this computer: http://127.0.0.1:{PORT}/#/reset/{token}")
     else:
         sys.exit(USAGE)
 
@@ -2370,7 +2551,7 @@ def sd_notify(message):
 def self_check():
     """Fail before saying 'ready' if the database or the page files aren't usable."""
     connect().execute("SELECT COUNT(*) FROM users").fetchone()
-    for name in ("index.html", "app.js", "style.css", "icons.svg"):
+    for name in ("index.html", "app.js", "boot.js", "style.css", "icons.svg"):
         if not os.path.isfile(os.path.join(STATIC_DIR, name)):
             raise SystemExit(f"Missing static/{name}")
 
