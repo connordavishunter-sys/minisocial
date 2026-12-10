@@ -22,6 +22,9 @@ python3 server.py invite             # print a new invite code
 python3 server.py make-admin NAME    # give someone the admin role
 ```
 
+Once it runs as a service (HOSTING.md), `./update.sh` pulls the latest code from GitHub
+and switches to it without taking the site down.
+
 Requires Python 3.8+.
 
 ## Features
@@ -53,6 +56,7 @@ Requires Python 3.8+.
 - `server.py`: the whole backend
 - `static/`: `index.html`, `style.css`, `app.js`
 - `HOSTING.md`: going online with Cloudflare Tunnel, auto-start, backups and restoring
+- `update.sh`: sets up the services and updates the site with no downtime
 - `social.db`, `uploads/` and `backups/` are created when the site runs (not committed)
 
 Limits (file size, storage per user, post length) are set near the top of `server.py`.

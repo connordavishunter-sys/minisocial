@@ -13,6 +13,8 @@ import secrets
 import sqlite3
 import sys
 import shutil
+import signal
+import socket
 import tempfile
 import threading
 import time
@@ -39,6 +41,9 @@ PORT = int(os.environ.get("PORT", "8000"))
 # visitors to MiniSocial: it then reads the visitor's real address (for login
 # limits) and https status (for secure cookies) from the headers the proxy adds.
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "") == "1"
+# Let a second copy listen on the same port while updating (update.sh sets this).
+REUSE_PORT = os.environ.get("REUSE_PORT", "") == "1"
+DRAIN_SECONDS = 60          # on stop, how long to wait for requests in progress (e.g. uploads)
 
 # ---- Backups ----------------------------------------------------------------
 # Point BACKUP_DIR at another disk or a synced folder: a backup on the same disk
@@ -2232,19 +2237,113 @@ def cli(args):
         sys.exit(USAGE)
 
 
+# ======================================================================
+# Running, and stopping without dropping requests
+# ======================================================================
+class Server(ThreadingHTTPServer):
+    """Counts requests in progress so a stop can wait for them to finish."""
+
+    def __init__(self, *args, **kwargs):
+        self.active = 0
+        self.idle = threading.Condition()
+        super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        if REUSE_PORT:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        super().server_bind()
+
+    def process_request(self, request, client_address):
+        with self.idle:
+            self.active += 1
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.request_done()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.request_done()
+
+    def request_done(self):
+        with self.idle:
+            self.active -= 1
+            self.idle.notify_all()
+
+    def finish_up(self):
+        """After serve_forever() returns: take any connections already waiting, stop
+        listening, then wait for every request in progress."""
+        self.socket.setblocking(False)
+        while True:
+            try:
+                request, address = self.socket.accept()
+            except OSError:
+                break
+            request.setblocking(True)
+            self.process_request(request, address)
+        self.socket.close()
+        deadline = time.time() + DRAIN_SECONDS
+        with self.idle:
+            while self.active and time.time() < deadline:
+                self.idle.wait(deadline - time.time())
+            return self.active
+
+
+def sd_notify(message):
+    """Tell systemd how we're doing (only when started by a Type=notify service)."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(address)
+            s.sendall(message.encode())
+    except OSError:
+        pass
+
+
+def self_check():
+    """Fail before saying 'ready' if the database or the page files aren't usable."""
+    connect().execute("SELECT COUNT(*) FROM users").fetchone()
+    for name in ("index.html", "app.js", "style.css", "icons.svg"):
+        if not os.path.isfile(os.path.join(STATIC_DIR, name)):
+            raise SystemExit(f"Missing static/{name}")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         cli(sys.argv[1:])
         sys.exit()
     init_db()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    self_check()
+    server = Server((HOST, PORT), Handler)
+    stopping = threading.Event()
+
+    def stop(signum, frame):
+        if stopping.is_set():           # second Ctrl+C: don't wait any longer
+            os._exit(1)
+        stopping.set()
+        sd_notify("STOPPING=1")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     threading.Thread(target=backup_loop, daemon=True).start()
     print(f"MiniSocial running at http://{HOST}:{PORT}  (Ctrl+C to stop)")
     if BACKUP_EVERY_HOURS > 0:
         print(f"Backups: every {BACKUP_EVERY_HOURS:g} h to {BACKUP_DIR} (keeping {BACKUP_KEEP})")
     if TRUST_PROXY:
         print("TRUST_PROXY is on: only run this way behind a tunnel or proxy on this machine")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nBye!")
+    sd_notify("READY=1")
+    server.serve_forever()
+    if server.active:
+        print(f"\nStopping: finishing {server.active} request(s) in progress...", flush=True)
+    left = server.finish_up()
+    if left:
+        print(f"Gave up waiting for {left} request(s) after {DRAIN_SECONDS} s")
+    print("Bye!")

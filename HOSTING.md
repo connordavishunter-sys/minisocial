@@ -38,37 +38,37 @@ the database doesn't become fragmented. It only affects files created afterwards
 
 ## 3. Start MiniSocial automatically
 
-Create `~/.config/systemd/user/minisocial.service`. Change the two paths to where
-MiniSocial is:
-
-```ini
-[Unit]
-Description=MiniSocial
-After=network-online.target
-
-[Service]
-WorkingDirectory=/home/YOU/minisocial
-ExecStart=/usr/bin/python3 /home/YOU/minisocial/server.py
-Environment=TRUST_PROXY=1
-Environment=BACKUP_DIR=/home/YOU/minisocial-backups
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
-```
-
-Then:
+From the MiniSocial folder, run:
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now minisocial
+./update.sh setup
 loginctl enable-linger $USER
 ```
 
-The last command keeps it running when you're logged out. See its output with
-`journalctl --user -u minisocial -f`.
+`setup` installs two systemd services, `minisocial@blue` and `minisocial@green`, and starts
+the blue one. They run the same folder; having two is what makes updates seamless (see
+"Updating" in section 6). If you already had a `minisocial.service` from an earlier
+version of this guide, `setup` replaces it and copies its `Environment=` settings over.
+The site is down for about a second during that switch, once.
 
-**Settings you can add as more `Environment=` lines:**
+`loginctl enable-linger` keeps it running when you're logged out.
+
+Your settings live in `minisocial.env` in the MiniSocial folder, one `NAME=value` per line.
+`setup` creates it, and git ignores it. After changing it, run `./update.sh --no-pull`
+to apply it without downtime.
+
+Other useful commands:
+
+```bash
+./update.sh status
+```
+```bash
+journalctl --user -u 'minisocial@*' -f
+```
+
+The first shows which copy is running. The second follows the server's output.
+
+**Settings for `minisocial.env`:**
 
 | Setting | What it does |
 |---|---|
@@ -149,12 +149,12 @@ copies elsewhere.
 
 ### Restoring
 
-1. Stop MiniSocial: `systemctl --user stop minisocial`.
+1. Stop MiniSocial: `./update.sh stop`.
 2. Move the current `social.db` and `uploads/` aside, for example by renaming them to `*.old`.
 3. Copy `BACKUP_DIR/<date>/social.db` into the MiniSocial folder.
 4. Create `uploads/blobs/` and copy everything from `BACKUP_DIR/files/` into it.
 5. Copy `BACKUP_DIR/<date>/avatars/` to `uploads/avatars/`.
-6. Start it again: `systemctl --user start minisocial`.
+6. Start it again: `./update.sh start`.
 
 ## 6. Running the site
 
@@ -165,5 +165,21 @@ copies elsewhere.
   replies and profile. You can undo it from Admin → Users.
 - **Login protection:** after 10 wrong passwords in 15 minutes, from one visitor or for
   one username, logins pause for a while. Signups are limited to 5 an hour per visitor.
-- **Updating MiniSocial:** `git pull`, then `systemctl --user restart minisocial`.
-  The database upgrades itself on start.
+- **Updating MiniSocial:** run `./update.sh` in the MiniSocial folder. With no downtime it:
+  1. pulls the latest code from GitHub and checks `server.py` for typos;
+  2. makes a backup;
+  3. starts the new version alongside the old one on the same port, and waits until
+     it reports it's ready;
+  4. stops the old one, which first finishes any requests it's in the middle of,
+     uploads included (it waits up to 60 seconds).
+
+  If the new version fails at any step, the old one keeps running and the folder is put
+  back to the code that's running, so a reboot won't pick up the broken version.
+  The script prints a command to go back to the previous version if you need to.
+
+  The database upgrades itself when the new version starts. While both versions run, for
+  a second or two, the old one keeps working, because upgrades only ever add tables and
+  columns. Keep it that way: an update that renames or removes a column needs a normal
+  stop and start (`./update.sh stop`, `git pull`, `./update.sh start`).
+
+  The login limits are kept in memory, so they reset with each update.
