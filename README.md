@@ -30,22 +30,24 @@ Requires Python 3.8+.
 ## Features
 
 - Accounts, profiles with avatar and bio, follow / Following feed
+- Icons from [Lucide](https://lucide.dev), stored locally in `static/icons.svg`
 - Posts and replies with rich text (bold, italic, strike, code, links, quotes, lists), `@mentions` and `#hashtags`
 - Likes, notifications (likes, replies, mentions, follows), "new posts" banner
-- Search posts, people and hashtags (🔍); results stay newest first
-- Bookmarks: save posts to a private list (🔖)
-- Direct messages (💬): private one-to-one chats with unread badges, "Seen" receipts and live updates.
-  Attach files from your Drive: DM files open only for the two people in the conversation
+- Search posts, people and hashtags; results stay newest first
+- Bookmarks: save posts to a private list
+- Direct messages: private one-to-one chats with unread badges, "Seen" receipts and live updates.
+  The same formatting bar as posts. Edit or delete messages you sent (for both people; edits and
+  deletions show up live). Attach files from your Drive: DM files open only for the two people in the conversation
 - Block and mute (on a profile; manage them in Settings). Block hides both people from each other and stops
   follows, likes, replies, mentions and messages. Mute is one-way and silent: their posts leave your feeds
   (not their profile) and their notifications and messages stop counting as unread
-- Light / dark theme: Auto follows your device, or pick one (🌓 in the header, or Settings)
+- Light / dark theme: Auto follows your device, or pick one (the sun/moon icon in the header, or Settings)
 - Edit and delete your own posts; change password; delete account
 - Drive: folders, text files, upload files or whole folders, rename, delete, download (folders as .zip)
 - Attach Drive files to posts and replies: media thumbnails with a viewer, other files as downloads
 
 ### Running the site
-- Sign up by invite link (default), open to anyone, or closed. Set it in 🛡️ Admin
+- Sign up by invite link (default), open to anyone, or closed. Set it in Admin (the shield icon)
 - Admin page: handle reports, suspend or unsuspend accounts, grant admin, create and revoke invites
 - Members can report posts, replies, direct messages and accounts
 - Login protection: repeated wrong passwords pause logins per visitor and per username; signups are rate limited

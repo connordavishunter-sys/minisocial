@@ -136,6 +136,15 @@
       <p id="dm-notice" class="notice dm-notice" hidden></p>
       <div id="dm-pending" class="dm-pending"></div>
       <form id="dm-form" class="dm-form">
+        <div class="toolbar">
+          <button type="button" data-fmt="bold" title="Bold (Ctrl+B)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#bold"></use></svg></button>
+          <button type="button" data-fmt="italic" title="Italic (Ctrl+I)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#italic"></use></svg></button>
+          <button type="button" data-fmt="strike" title="Strikethrough"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#strikethrough"></use></svg></button>
+          <button type="button" data-fmt="code" title="Code"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#code"></use></svg></button>
+          <button type="button" data-fmt="link" title="Link"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#link"></use></svg></button>
+          <button type="button" data-fmt="quote" title="Quote"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#quote"></use></svg></button>
+          <button type="button" data-fmt="list" title="Bulleted list"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#list"></use></svg></button>
+        </div>
         <button type="button" class="icon-btn dm-attach" id="dm-attach"
                 title="Attach from your Drive. Only you and this person can open it."><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#paperclip"></use></svg></button>
         <textarea name="body" rows="1" placeholder="Write a message…" title="Enter to send, Shift+Enter for a new line"></textarea>

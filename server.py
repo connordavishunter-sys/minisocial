@@ -176,6 +176,8 @@ CREATE TABLE IF NOT EXISTS messages (
     body         TEXT NOT NULL,
     created_at   INTEGER NOT NULL,
     read_at      INTEGER,
+    edited_at    INTEGER,
+    deleted_at   INTEGER,            -- deleted by the sender: body cleared, files removed
     CHECK (sender_id != recipient_id)
 );
 -- Site settings changed from the admin page (e.g. signup_mode).
@@ -415,6 +417,10 @@ def init_db():
     post_cols = columns(conn, "posts")
     if "edited_at" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN edited_at INTEGER")
+    message_cols = columns(conn, "messages")
+    for col in ("edited_at", "deleted_at"):
+        if col not in message_cols:
+            conn.execute(f"ALTER TABLE messages ADD COLUMN {col} INTEGER")
     if "message_id" not in columns(conn, "attachments"):
         conn.execute("ALTER TABLE attachments ADD COLUMN message_id INTEGER "
                      "REFERENCES messages(id) ON DELETE CASCADE")
@@ -1492,7 +1498,7 @@ def api_unread_count(h):
         count = h.db.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND read = 0 AND "
                              + hidden_actor_sql("actor_id"), (user["id"],) * 4).fetchone()[0]
         messages = h.db.execute("SELECT COUNT(*) FROM messages WHERE recipient_id = ? AND read_at IS NULL "
-                                "AND " + hidden_actor_sql("sender_id"), (user["id"],) * 4).fetchone()[0]
+                                "AND deleted_at IS NULL AND " + hidden_actor_sql("sender_id"), (user["id"],) * 4).fetchone()[0]
     reports = None
     if user and user["is_admin"]:
         reports = h.db.execute("SELECT COUNT(*) FROM reports WHERE resolved_at IS NULL").fetchone()[0]
@@ -1511,8 +1517,10 @@ def api_mark_read(h):
 # ======================================================================
 
 def message_dict(r, uid, attachments=()):
-    return {"id": r["id"], "body": r["body"], "created_at": r["created_at"],
-            "mine": r["sender_id"] == uid, "attachments": list(attachments)}
+    deleted = r["deleted_at"] is not None
+    return {"id": r["id"], "body": "" if deleted else r["body"], "created_at": r["created_at"],
+            "edited_at": r["edited_at"], "deleted": deleted,
+            "mine": r["sender_id"] == uid, "attachments": [] if deleted else list(attachments)}
 
 
 def messages_json(db, rows, uid):
@@ -1526,13 +1534,13 @@ def api_inbox(h):
     rows = h.db.execute("""
         WITH mine AS (
             SELECT id, CASE WHEN sender_id = :me THEN recipient_id ELSE sender_id END AS other,
-                   recipient_id = :me AND read_at IS NULL AS unread
+                   recipient_id = :me AND read_at IS NULL AND deleted_at IS NULL AS unread
             FROM messages WHERE sender_id = :me OR recipient_id = :me
         ), convo AS (
             SELECT other, MAX(id) AS last_id, SUM(unread) AS unread FROM mine GROUP BY other
         )
         SELECT c.other, c.unread, u.username, u.avatar,
-               m.id, m.body, m.created_at, m.sender_id,
+               m.id, m.body, m.created_at, m.sender_id, m.edited_at, m.deleted_at,
                (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS files,
                EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = :me AND b.blocked_id = c.other)
                                                OR (b.blocker_id = c.other AND b.blocked_id = :me)) AS blocked,
@@ -1550,16 +1558,24 @@ def api_inbox(h):
 
 def api_thread(h, username):
     """Messages with one person. ?after=ID for newer ones (polling),
-    ?before=ID for an older page; otherwise the latest page. Oldest first."""
+    ?before=ID for an older page; otherwise the latest page. Oldest first.
+    With ?after, ?since=TIME (the `now` of the previous answer) also returns, as
+    `changed`, older messages edited or deleted since then."""
     me = h.require_user()
     other = find_user(h, username)
     pair = "((sender_id = :me AND recipient_id = :them) OR (sender_id = :them AND recipient_id = :me))"
     args = {"me": me["id"], "them": other["id"]}
-    after, before = h.int_param("after"), h.int_param("before")
+    after, before, since = h.int_param("after"), h.int_param("before"), h.int_param("since")
+    now = int(time.time())
     has_more = False
+    changed = []
     if after:
         rows = h.db.execute(f"SELECT * FROM messages WHERE {pair} AND id > :after ORDER BY id LIMIT 200",
                             {**args, "after": after}).fetchall()
+        if since:
+            changed = h.db.execute(f"SELECT * FROM messages WHERE {pair} AND id <= :after "
+                                   "AND (edited_at >= :since OR deleted_at >= :since) ORDER BY id LIMIT 200",
+                                   {**args, "after": after, "since": since}).fetchall()
     else:
         rows = h.db.execute(f"SELECT * FROM messages WHERE {pair} AND id < :before "
                             "ORDER BY id DESC LIMIT :n",
@@ -1579,7 +1595,8 @@ def api_thread(h, username):
                  "blocks_me": rel("SELECT 1 FROM blocks WHERE blocked_id = ? AND blocker_id = ?"),
                  "muted_by_me": rel("SELECT 1 FROM mutes WHERE muter_id = ? AND muted_id = ?")},
         "messages": messages_json(h.db, rows, me["id"]),
-        "has_more": has_more, "seen_upto": seen or 0,
+        "changed": messages_json(h.db, changed, me["id"]),
+        "has_more": has_more, "seen_upto": seen or 0, "now": now,
     })
 
 
@@ -1600,6 +1617,46 @@ def api_send_message(h, username):
         add_attachments(h.db, "message_id", msg_id, items)
     row = h.db.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
     h.send_json({"message": messages_json(h.db, [row], me["id"])[0]}, 201)
+
+
+def own_message(h, message_id, user, verb):
+    msg = h.db.execute("SELECT * FROM messages WHERE id = ? AND deleted_at IS NULL",
+                       (int(message_id),)).fetchone()
+    # someone else's message reads as missing, so ids can't be probed
+    if not msg or user["id"] not in (msg["sender_id"], msg["recipient_id"]):
+        raise ApiError(404, "Message not found")
+    if msg["sender_id"] != user["id"]:
+        raise ApiError(403, f"You can only {verb} messages you sent")
+    return msg
+
+
+def api_edit_message(h, message_id):
+    me = h.require_user()
+    msg = own_message(h, message_id, me, "edit")
+    ensure_can_interact(h.db, me["id"], msg["recipient_id"])
+    body = clean_text(h.read_json().get("body"), MAX_MESSAGE_LEN, "Messages")
+    has_files = h.db.execute("SELECT 1 FROM attachments WHERE message_id = ?", (msg["id"],)).fetchone()
+    if not body and not has_files:
+        raise ApiError(400, "A message without attachments needs some text")
+    if body != msg["body"]:
+        with h.db:
+            h.db.execute("UPDATE messages SET body = ?, edited_at = ? WHERE id = ?",
+                         (body, int(time.time()), msg["id"]))
+    row = h.db.execute("SELECT * FROM messages WHERE id = ?", (msg["id"],)).fetchone()
+    h.send_json({"message": messages_json(h.db, [row], me["id"])[0]})
+
+
+def api_delete_message(h, message_id):
+    """Deletes for both people. A placeholder stays so the conversation still makes
+    sense; the text and files are gone. Reports already made keep their copy."""
+    me = h.require_user()
+    msg = own_message(h, message_id, me, "delete")
+    with h.db:
+        h.db.execute("UPDATE messages SET body = '', deleted_at = ? WHERE id = ?", (int(time.time()), msg["id"]))
+        h.db.execute("DELETE FROM attachments WHERE message_id = ?", (msg["id"],))
+    gc_blobs(h.db)
+    row = h.db.execute("SELECT * FROM messages WHERE id = ?", (msg["id"],)).fetchone()
+    h.send_json({"message": messages_json(h.db, [row], me["id"])[0]})
 
 
 # ======================================================================
@@ -1627,7 +1684,8 @@ def report_target(db, me, kind, target):
         return r["id"], r["user_id"], snap(r["username"], r["body"], atts)
     if kind == "message":   # only a message sent to you; the admin sees just that message
         r = db.execute("SELECT m.id, m.body, m.sender_id, u.username FROM messages m "
-                       "JOIN users u ON u.id = m.sender_id WHERE m.id = ? AND m.recipient_id = ?",
+                       "JOIN users u ON u.id = m.sender_id WHERE m.id = ? AND m.recipient_id = ? "
+                       "AND m.deleted_at IS NULL",
                        (int(target), me["id"])).fetchone()
         if not r:
             raise ApiError(404, "Message not found")
@@ -2188,6 +2246,8 @@ ROUTES = [
     ("GET",    r"/api/messages",                    api_inbox),
     ("GET",    r"/api/messages/(\w{1,20})",         api_thread),
     ("POST",   r"/api/messages/(\w{1,20})",         api_send_message),
+    ("PATCH",  r"/api/message/(\d+)",               api_edit_message),
+    ("DELETE", r"/api/message/(\d+)",               api_delete_message),
     ("POST",   r"/api/reports",                     api_create_report),
     ("GET",    r"/api/admin",                       api_admin_overview),
     ("PATCH",  r"/api/admin/settings",              api_admin_settings),

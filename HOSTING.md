@@ -12,10 +12,10 @@ also needs a domain name added to Cloudflare (from about $10 a year).
 ## 1. Before you go online
 
 1. Start it on the laptop: `python3 server.py`, then open http://127.0.0.1:8000.
-2. **Sign up first.** The first account on a new site becomes the admin (🛡️ in the header).
+2. **Sign up first.** The first account on a new site becomes the admin (the shield icon in the header).
    On a site that already has accounts, the oldest account became the admin when you
    upgraded. Change it with `python3 server.py make-admin USERNAME`.
-3. In 🛡️ **Admin → Site**, check **Who can sign up** is **Invite only** (the default).
+3. In **Admin → Site**, check **Who can sign up** is **Invite only** (the default).
 4. In **Admin → Invites**, create invite links for the people you want to join.
    From a terminal you can also run `python3 server.py invite`.
 
@@ -159,7 +159,7 @@ copies elsewhere.
 ## 6. Running the site
 
 - **Reports:** members can report posts, replies, messages and accounts. They show up
-  in 🛡️ Admin with a red badge. From there you can delete the content, suspend the
+  in Admin (the shield icon) with a red badge. From there you can delete the content, suspend the
   person, or dismiss the report.
 - **Suspending** logs the person out, stops them logging in, and hides their posts,
   replies and profile. You can undo it from Admin → Users.

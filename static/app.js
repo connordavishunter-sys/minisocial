@@ -370,6 +370,23 @@ function renderAttachments(list, onRemove) {
   return box;
 }
 
+// The formatting bar's buttons, plus Ctrl+B / Ctrl+I, and Ctrl+Enter to submit.
+function wireFormatting(form, ta) {
+  form.querySelectorAll("[data-fmt]").forEach((b) => {
+    b.onclick = () => { applyFormat(ta, b.dataset.fmt); ta.dispatchEvent(new Event("input")); };
+  });
+  ta.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    const k = e.key.toLowerCase();
+    if (k === "b" || k === "i") {
+      e.preventDefault();
+      applyFormat(ta, k === "b" ? "bold" : "italic");
+      ta.dispatchEvent(new Event("input"));
+    }
+    if (k === "enter") { e.preventDefault(); form.requestSubmit(); }
+  });
+}
+
 // ======================================================================
 // Composer (posts, replies, editing): toolbar + textarea + attachments
 // ======================================================================
@@ -390,13 +407,7 @@ function makeComposer({ placeholder = "", maxLen, submitLabel = "Post", value = 
   ta.addEventListener("input", updateCount);
   updateCount();
 
-  form.querySelectorAll("[data-fmt]").forEach((b) => { b.onclick = () => applyFormat(ta, b.dataset.fmt); });
-  ta.addEventListener("keydown", (e) => {
-    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-    const k = e.key.toLowerCase();
-    if (k === "b" || k === "i") { e.preventDefault(); applyFormat(ta, k === "b" ? "bold" : "italic"); }
-    if (k === "enter") { e.preventDefault(); form.requestSubmit(); }
-  });
+  wireFormatting(form, ta);
 
   let files = [];
   const pending = $(".pending", form);
@@ -1309,7 +1320,8 @@ $("#delete-form").addEventListener("submit", async (e) => {
 // Direct messages
 // ======================================================================
 let lastInboxUnread = -1;
-const dm = { user: null, messages: [], hasMore: false, seenUpto: 0, busy: false };
+const dm = { user: null, messages: [], hasMore: false, seenUpto: 0, since: 0, busy: false,
+             canSend: false, editing: null, editor: null };
 
 async function loadInbox(showLoading = true) {
   const box = $("#inbox-list");
@@ -1323,7 +1335,7 @@ async function loadInbox(showLoading = true) {
     }
     for (const c of conversations) {
       const text = stripMarkdown(c.last.body);
-      const snippet = el("div", "snippet", c.last.mine ? "You: " : "", text ||
+      const snippet = el("div", "snippet", c.last.mine ? "You: " : "", c.last.deleted ? el("i", null, "Message deleted") : text ||
         (c.last.files ? el("span", null, icon("paperclip"), c.last.files === 1 ? " Attachment" : ` ${c.last.files} attachments`) : ""));
       const top = el("div", "top", el("strong", null, "@" + c.username),
         el("span", "muted", timeAgo(c.last.created_at)),
@@ -1364,30 +1376,53 @@ function drawThread(mode) {
   const fromBottom = scroller.scrollHeight - scroller.scrollTop;
   const nearBottom = fromBottom - scroller.clientHeight < 80;
   const list = $("#thread-list");
+  // Redrawing detaches the edit box; remember the cursor so typing isn't interrupted.
+  const editing = dm.editor && dm.editor.contains(document.activeElement) ? document.activeElement : null;
+  const caret = editing && [editing.selectionStart, editing.selectionEnd];
   list.replaceChildren();
   let day = "";
-  const lastMine = dm.messages.findLast((m) => m.mine);
+  const lastMine = dm.messages.findLast((m) => m.mine && !m.deleted);
   for (const m of dm.messages) {
     const d = dayLabel(m.created_at);
     if (d !== day) { list.append(el("div", "dm-day", d)); day = d; }
+    const row = el("div", "dm" + (m.mine ? " mine" : ""));
+    list.append(row);
+    if (m.deleted) {
+      row.append(el("div", "bubble deleted", icon("ban"), "Message deleted"), el("div", "when", clock(m.created_at)));
+      continue;
+    }
     let when = clock(m.created_at);
     if (m === lastMine && m.id <= dm.seenUpto) when += " · Seen";
     const whenEl = el("div", "when", when);
-    if (!m.mine) {
-      const rep = el("button", "link", "Report");
-      rep.title = "Report this message to the site admin";
-      rep.onclick = () => report("message", m.id, "message");
-      whenEl.append(" ·", rep);
+    if (m.edited_at) {
+      const ed = el("span", "edited", " · Edited");
+      ed.title = "Edited " + new Date(m.edited_at * 1000).toLocaleString();
+      whenEl.append(ed);
     }
-    const row = el("div", "dm" + (m.mine ? " mine" : ""));
-    if (m.body) {
+    const action = (label, title, onclick) => {
+      const b = el("button", "link act", label);
+      b.title = title;
+      b.onclick = onclick;
+      whenEl.append(el("span", "act", " · "), b);
+    };
+    if (m.mine && dm.editing !== m.id) {
+      if (dm.canSend) action("Edit", "Edit this message", () => editMessage(m));
+      action("Delete", "Delete this message for both of you", () => deleteMessage(m));
+    } else if (!m.mine) {
+      action("Report", "Report this message to the site admin", () => report("message", m.id, "message"));
+    }
+    if (dm.editing === m.id) row.append(dm.editor);
+    else if (m.body) {
       const bubble = el("div", "bubble rich", renderRich(m.body));
       bubble.title = new Date(m.created_at * 1000).toLocaleString();
       row.append(bubble);
     }
     if (m.attachments?.length) row.append(el("div", "dm-files", renderAttachments(m.attachments, null)));
     row.append(whenEl);
-    list.append(row);
+  }
+  if (editing && editing.isConnected) {
+    editing.focus({ preventScroll: true });
+    editing.setSelectionRange(...caret);
   }
   $("#thread-empty").hidden = dm.messages.length > 0;
   $("#thread-more").hidden = !dm.hasMore;
@@ -1395,8 +1430,51 @@ function drawThread(mode) {
   else if (mode === "keep") scroller.scrollTop = scroller.scrollHeight - fromBottom;
 }
 
+// Edits happen in place: the bubble becomes a small composer until saved or cancelled.
+function editMessage(m) {
+  dm.editing = m.id;
+  dm.editor = makeComposer({
+    value: m.body, maxLen: MAX_MESSAGE, submitLabel: "Save", attach: false, rows: 2,
+    cancel: stopEditing,
+    onSubmit: async (body) => {
+      const r = await api(`/api/message/${m.id}`, { method: "PATCH", json: { body: body.trim() } });
+      Object.assign(m, r.message);
+      stopEditing();
+    },
+  });
+  dm.editor.classList.add("dm-edit");
+  dm.editor.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") stopEditing();
+    // Enter saves, like Enter sends in the message box; Shift+Enter is a new line
+    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.isComposing) {
+      e.preventDefault();
+      dm.editor.requestSubmit();
+    }
+  });
+  drawThread();
+  dm.editor.focusText();
+}
+
+function stopEditing() {
+  if (dm.editing === null) return;
+  dm.editing = dm.editor = null;
+  drawThread();
+  dmText.focus();
+}
+
+async function deleteMessage(m) {
+  if (!confirm("Delete this message for both of you?\n\nAny files in it are removed too.")) return;
+  try {
+    const r = await api(`/api/message/${m.id}`, { method: "DELETE" });
+    Object.assign(m, r.message);
+    if (dm.editing === m.id) stopEditing();
+    drawThread();
+  } catch (err) { alert(err.message); }
+}
+
 async function openThread(username) {
-  Object.assign(dm, { user: null, messages: [], hasMore: false, seenUpto: 0 });
+  Object.assign(dm, { user: null, messages: [], hasMore: false, seenUpto: 0, since: 0,
+                      canSend: false, editing: null, editor: null });
   const who = $("#thread-who");
   who.replaceChildren(el("span", "muted", "Loading…"));
   $("#thread-list").replaceChildren();
@@ -1410,10 +1488,11 @@ async function openThread(username) {
   try {
     const r = await api(`/api/messages/${encodeURIComponent(username)}`);
     if (view.name !== "thread" || view.user !== username) return;
-    Object.assign(dm, { user: r.user, messages: r.messages, hasMore: r.has_more, seenUpto: r.seen_upto });
+    Object.assign(dm, { user: r.user, messages: r.messages, hasMore: r.has_more, seenUpto: r.seen_upto, since: r.now });
     who.replaceChildren(avatar(r.user.username, r.user.avatar, 32), "@" + r.user.username);
     who.href = profileLink(r.user.username);
     const u = r.user, canSend = !u.is_me && !u.blocked_by_me && !u.blocks_me;
+    dm.canSend = canSend;
     form.hidden = !canSend;
     $("#thread-muted").hidden = !u.muted_by_me;
     const notice = u.is_me ? "You can't message yourself."
@@ -1466,11 +1545,21 @@ async function pollThread() {
   const after = dm.messages.length ? dm.messages[dm.messages.length - 1].id : 0;
   dm.busy = true;
   try {
-    const r = await api(`/api/messages/${encodeURIComponent(name)}` + (after ? `?after=${after}` : ""));
+    const r = await api(`/api/messages/${encodeURIComponent(name)}` +
+                        (after ? `?after=${after}&since=${dm.since}` : ""));
     if (view.name !== "thread" || dm.user?.username !== name) return;
-    const known = new Set(dm.messages.map((m) => m.id));
-    const fresh = r.messages.filter((m) => !known.has(m.id));
-    if (fresh.length || r.seen_upto !== dm.seenUpto) {
+    dm.since = r.now;
+    const byId = new Map(dm.messages.map((m) => [m.id, m]));
+    const fresh = r.messages.filter((m) => !byId.has(m.id));
+    let changed = false;
+    for (const c of r.changed || []) {
+      const m = byId.get(c.id);
+      if (!m || (m.edited_at === c.edited_at && m.deleted === c.deleted)) continue;
+      Object.assign(m, c);
+      changed = true;
+      if (c.deleted && dm.editing === c.id) dm.editing = dm.editor = null;
+    }
+    if (fresh.length || changed || r.seen_upto !== dm.seenUpto) {
       dm.messages.push(...fresh);
       dm.seenUpto = r.seen_upto;
       drawThread();
@@ -1482,6 +1571,7 @@ async function pollThread() {
 setInterval(pollThread, DM_POLL_MS);
 
 const dmText = $("#dm-form").elements.body;
+wireFormatting($("#dm-form"), dmText);
 const fitDmText = () => { dmText.style.height = "auto"; dmText.style.height = dmText.scrollHeight + 2 + "px"; };
 dmText.addEventListener("input", fitDmText);
 dmText.addEventListener("keydown", (e) => {
@@ -1498,7 +1588,7 @@ $("#dm-form").addEventListener("submit", async (e) => {
   err.textContent = "";
   if ((!body && !dmFiles.length) || !dm.user) return;
   if (body.length > MAX_MESSAGE) return (err.textContent = `Messages are limited to ${MAX_MESSAGE} characters`);
-  const button = $("#dm-form button");
+  const button = $("#dm-form button[type=submit]");
   button.disabled = true;
   try {
     const { message } = await api(`/api/messages/${encodeURIComponent(dm.user.username)}`,
