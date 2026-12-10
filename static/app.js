@@ -24,6 +24,18 @@ function el(tag, cls, ...children) {
   return node;
 }
 
+// Lucide icons from static/icons.svg, drawn in the current text colour.
+const SVG_NS = "http://www.w3.org/2000/svg";
+function icon(name) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", `/static/icons.svg#${name}`);
+  svg.append(use);
+  return svg;
+}
+
 async function api(path, options = {}) {
   const opts = { credentials: "same-origin", ...options };
   if (opts.json !== undefined) {
@@ -80,13 +92,12 @@ function avatarLink(name, url, size) {
 
 function fileIcon(item) {
   const name = item.name.toLowerCase();
-  if (item.kind === "image") return "🖼️";
-  if (item.kind === "video") return "🎬";
-  if (item.kind === "audio") return "🎵";
-  if (/\.(zip|rar|7z|tar|gz|bz2|xz)$/.test(name)) return "🗜️";
-  if (name.endsWith(".pdf")) return "📕";
-  if (item.mime && item.mime.startsWith("text/plain")) return "📄";
-  return "📦";
+  if (item.kind === "image") return icon("image");
+  if (item.kind === "video") return icon("film");
+  if (item.kind === "audio") return icon("music");
+  if (/\.(zip|rar|7z|tar|gz|bz2|xz)$/.test(name)) return icon("file-archive");
+  if (name.endsWith(".pdf") || (item.mime && item.mime.startsWith("text/plain"))) return icon("file-text");
+  return icon("file");
 }
 
 // ======================================================================
@@ -271,7 +282,7 @@ function renderViewer() {
   } else if (it.kind === "audio") {
     const a = el("audio");
     Object.assign(a, { src: it.url, controls: true, autoplay: true });
-    stage.append(el("div", "audio-box", el("div", "big-icon", "🎵"), a));
+    stage.append(el("div", "audio-box", el("div", "big-icon", icon("music")), a));
   } else if (it.mime && it.mime.startsWith("text/plain")) {
     const pre = el("pre", null, "Loading…");
     stage.append(pre);
@@ -310,7 +321,7 @@ function renderAttachments(list, onRemove) {
   const media = list.filter((a) => ["image", "video", "audio"].includes(a.kind));
   const files = list.filter((a) => !media.includes(a));
   const removeBtn = (a) => {
-    const x = el("button", "remove", "✕");
+    const x = el("button", "remove", icon("x"));
     x.type = "button";
     x.title = "Remove";
     x.onclick = (e) => { e.stopPropagation(); onRemove(a); };
@@ -331,9 +342,9 @@ function renderAttachments(list, onRemove) {
       } else if (a.kind === "video") {
         const v = el("video");
         Object.assign(v, { src: a.url + "#t=0.1", preload: "metadata", muted: true, playsInline: true });
-        t.append(v, el("span", "play", "▶"));
+        t.append(v, el("span", "play", icon("play")));
       } else {
-        t.append(el("span", "icon", "🎵"), el("span", "fname", a.name));
+        t.append(icon("music"), el("span", "fname", a.name));
       }
       t.onclick = () => openViewer(media, i);
       if (onRemove) t.append(removeBtn(a));
@@ -345,7 +356,7 @@ function renderAttachments(list, onRemove) {
   if (files.length) {
     const fl = el("div", "file-list");
     for (const a of files) {
-      const dl = el("a", "button secondary small", "⬇ Download");
+      const dl = el("a", "button secondary small", icon("download"), "Download");
       dl.href = a.download;
       dl.download = a.name;
       const chip = el("div", "file-chip", el("span", null, fileIcon(a)), el("span", "fname", a.name),
@@ -515,14 +526,14 @@ function createDrive(root, { mode, onNavigate = null, onSelectionChange = null }
       row.append(cb);
     }
     const ico = el("span", "ico");
-    if (item.is_folder) ico.textContent = "📁";
+    if (item.is_folder) ico.append(icon("folder"));
     else if (item.kind === "image") {
       const img = el("img");
       img.src = item.url;
       img.alt = "";
       img.loading = "lazy";
       ico.append(img);
-    } else ico.textContent = fileIcon(item);
+    } else ico.append(fileIcon(item));
     row.append(ico, el("span", "name", item.name),
       el("span", "muted size", item.is_folder ? "" : fmtSize(item.size)),
       el("span", "muted date", new Date(item.updated_at * 1000).toLocaleDateString()));
@@ -553,14 +564,14 @@ function createDrive(root, { mode, onNavigate = null, onSelectionChange = null }
       b.onclick = (e) => { e.stopPropagation(); fn(); };
       box.append(b);
     };
-    const dl = el("a", null, "⬇");
+    const dl = el("a", null, icon("download"));
     dl.href = item.download;
     dl.download = item.is_folder ? item.name + ".zip" : item.name;
     dl.title = item.is_folder ? "Download as .zip" : "Download";
     dl.onclick = (e) => e.stopPropagation();
     box.append(dl);
-    if (item.editable) action("📝", "Edit text", () => openTextEditor({ item, onSaved: refresh }));
-    action("✏️", "Rename", async () => {
+    if (item.editable) action(icon("file-text"), "Edit text", () => openTextEditor({ item, onSaved: refresh }));
+    action(icon("pencil"), "Rename", async () => {
       const name = prompt("New name", item.name);
       if (!name || name === item.name) return;
       try {
@@ -568,7 +579,7 @@ function createDrive(root, { mode, onNavigate = null, onSelectionChange = null }
         refresh();
       } catch (err) { alert(err.message); }
     });
-    action("🗑️", "Delete", async () => {
+    action(icon("trash-2"), "Delete", async () => {
       const what = item.is_folder ? `the folder "${item.name}" and everything in it` : `"${item.name}"`;
       if (!confirm(`Delete ${what}?\n\nPosts that already use these files keep their copies.`)) return;
       try {
@@ -797,7 +808,7 @@ function renderReply(r, onDeleted) {
   const li = el("li", null, avatarLink(r.author, r.avatar, 30), main);
   const acts = el("div", "actions");
   if (me && !r.mine) {
-    const rep = el("button", "link danger", "⚑ Report");
+    const rep = el("button", "link danger", icon("flag"), "Report");
     rep.onclick = () => report("reply", r.id, "reply");
     acts.append(rep);
   }
@@ -851,7 +862,6 @@ function renderPost(post, { openReplies = false } = {}) {
   const likeBtn = $(".like", node);
   const setLike = (liked, count) => {
     likeBtn.classList.toggle("liked", liked);
-    likeBtn.firstChild.textContent = liked ? "♥ " : "♡ ";
     $(".like-count", node).textContent = count;
   };
   setLike(post.liked, post.like_count);
@@ -867,7 +877,7 @@ function renderPost(post, { openReplies = false } = {}) {
   const saveBtn = $(".bookmark", node);
   const setSaved = (saved) => {
     saveBtn.classList.toggle("saved", saved);
-    saveBtn.textContent = saved ? "★ Saved" : "☆ Save";
+    $("span", saveBtn).textContent = saved ? "Saved" : "Save";
     saveBtn.title = saved ? "Remove from bookmarks" : "Bookmark";
   };
   setSaved(post.bookmarked);
@@ -979,7 +989,7 @@ function showEmpty() {
     user: "No posts yet.",
     tag: "No posts with this hashtag yet.",
     search: view.q ? "No posts match your search." : "Type something to search.",
-    bookmarks: "No bookmarks yet. Press ☆ Save on a post to keep it here.",
+    bookmarks: "No bookmarks yet. Press Save on a post to keep it here.",
   }[view.name] || "No posts yet. Be the first!";
   empty.hidden = false;
 }
@@ -1059,7 +1069,7 @@ async function checkForNew() {
     if (token !== loadToken) return;
     const banner = $("#new-banner");
     banner.hidden = count === 0;
-    banner.textContent = `↑ Show ${count} new post${count === 1 ? "" : "s"}`;
+    banner.replaceChildren(icon("arrow-up"), `Show ${count} new post${count === 1 ? "" : "s"}`);
   } catch { /* offline or server restarting: try again next time */ }
 }
 
@@ -1116,8 +1126,8 @@ async function loadProfile(username) {
     $("#report-user-btn").onclick = () => report("user", user.username, "account");
     $("#profile-actions").hidden = !me || user.is_me;
     const muteBtn = $("#mute-btn"), blockBtn = $("#block-btn");
-    muteBtn.textContent = user.muted_by_me ? "🔊 Unmute" : "🔇 Mute";
-    blockBtn.textContent = user.blocked_by_me ? "Unblock" : "🚫 Block";
+    muteBtn.replaceChildren(icon(user.muted_by_me ? "volume-2" : "volume-x"), user.muted_by_me ? "Unmute" : "Mute");
+    blockBtn.replaceChildren(icon("ban"), user.blocked_by_me ? "Unblock" : "Block");
     muteBtn.onclick = () => toggleRelation(user.username, "mute");
     blockBtn.onclick = () => {
       if (!user.blocked_by_me && !confirm(`Block @${user.username}? You'll unfollow each other, and neither of you will see the other's posts or be able to message.`)) return;
@@ -1312,14 +1322,14 @@ async function loadInbox(showLoading = true) {
       box.append(el("p", "muted center", "No conversations yet. Start one above, or press Message on someone's profile."));
     }
     for (const c of conversations) {
-      const text = stripMarkdown(c.last.body) ||
-        (c.last.files ? `📎 ${c.last.files === 1 ? "Attachment" : c.last.files + " attachments"}` : "");
-      const snippet = (c.last.mine ? "You: " : "") + text;
+      const text = stripMarkdown(c.last.body);
+      const snippet = el("div", "snippet", c.last.mine ? "You: " : "", text ||
+        (c.last.files ? el("span", null, icon("paperclip"), c.last.files === 1 ? " Attachment" : ` ${c.last.files} attachments`) : ""));
       const top = el("div", "top", el("strong", null, "@" + c.username),
         el("span", "muted", timeAgo(c.last.created_at)),
-        c.blocked ? el("span", "flag", "🚫 Blocked") : c.muted ? el("span", "flag", "🔇 Muted") : null);
+        c.blocked ? el("span", "flag", icon("ban"), " Blocked") : c.muted ? el("span", "flag", icon("volume-x"), " Muted") : null);
       const a = el("a", "card convo" + (c.unread ? " unread" : ""), avatar(c.username, c.avatar, 44),
-        el("div", "grow", top, el("div", "snippet", snippet)),
+        el("div", "grow", top, snippet),
         c.unread ? el("span", "count", c.unread > 99 ? "99+" : String(c.unread)) : null);
       a.href = `#/messages/${encodeURIComponent(c.username)}`;
       box.append(a);
@@ -1517,7 +1527,7 @@ const userLink = (name) => {
   return a;
 };
 const btn = (label, cls, onclick) => {
-  const b = el("button", cls, label);
+  const b = el("button", cls, ...[].concat(label));   // label: text, an icon, or a list of both
   b.type = "button";
   b.onclick = async () => {
     b.disabled = true;
@@ -1547,7 +1557,7 @@ async function adminReports(body) {
     }));
   }
   body.replaceChildren(tabs);
-  if (!reports.length) body.append(el("p", "muted center", status === "open" ? "No open reports. 🎉" : "Nothing resolved yet."));
+  if (!reports.length) body.append(el("p", "muted center", status === "open" ? "No open reports." : "Nothing resolved yet."));
   const what = { post: "Post", reply: "Reply", message: "Direct message", user: "Account" };
   for (const r of reports) {
     const head = el("div", "head", el("strong", null, what[r.kind]), " by ", userLink(r.target_user),
@@ -1558,7 +1568,7 @@ async function adminReports(body) {
     card.append(el("div", "snapshot", r.snapshot));
     if (!r.exists) card.append(el("p", "muted", r.kind === "user" ? "This account no longer exists." : "This has already been deleted."));
     if (r.kind === "post" && r.exists) {
-      const open = el("a", "muted", "Open post →");
+      const open = el("a", "muted", "Open post");
       open.href = `#/p/${r.target_id}`;
       card.append(open);
     }
@@ -1570,7 +1580,7 @@ async function adminReports(body) {
         await adminReports(body);
       };
       const acts = el("div", "admin-actions");
-      if (r.exists && r.kind !== "user") acts.append(btn("🗑 Delete it", "danger-btn small", act("delete")));
+      if (r.exists && r.kind !== "user") acts.append(btn([icon("trash-2"), "Delete it"], "danger-btn small", act("delete")));
       if (r.target_user && !r.target_suspended) acts.append(btn(`Suspend @${r.target_user}`, "danger-btn small", act("suspend")));
       if (r.exists && r.kind !== "user" && r.target_user && !r.target_suspended) {
         acts.append(btn("Delete + suspend", "danger-btn small", act("delete+suspend")));
@@ -1715,7 +1725,7 @@ async function adminSite(body) {
     }));
   const proxy = el("div", "card", el("h3", null, "Internet access"),
     o.proxy_seen && !o.trust_proxy
-      ? el("p", "notice", "⚠️ Visitors are arriving through a tunnel, but TRUST_PROXY is off. Add TRUST_PROXY=1 " +
+      ? el("p", "notice", icon("triangle-alert"), " Visitors are arriving through a tunnel, but TRUST_PROXY is off. Add TRUST_PROXY=1 " +
           "(see HOSTING.md) so login limits work per visitor and cookies are marked secure.")
       : el("p", "muted", o.trust_proxy
         ? "TRUST_PROXY is on: visitor addresses and https come from your tunnel or proxy."
@@ -1726,7 +1736,7 @@ async function adminSite(body) {
 // ======================================================================
 // Theme: auto (follow the device) | light | dark, saved in this browser
 // ======================================================================
-const THEME_ICON = { auto: "🌓", light: "☀️", dark: "🌙" };
+const THEME_ICON = { auto: "sun-moon", light: "sun", dark: "moon" };
 const NEXT_THEME = { auto: "light", light: "dark", dark: "auto" };
 
 function getTheme() {
@@ -1745,7 +1755,7 @@ function setTheme(theme) {
 function showTheme(theme = getTheme()) {
   const btn = $("#theme-btn");
   if (btn) {
-    btn.textContent = THEME_ICON[theme];
+    btn.replaceChildren(icon(THEME_ICON[theme]));
     btn.title = `Theme: ${theme[0].toUpperCase() + theme.slice(1)} (click to change)`;
   }
   document.querySelectorAll("#theme-choice button").forEach((b) => {
@@ -1816,7 +1826,7 @@ function renderUserbar() {
   const themeBtn = el("button", "theme-btn");
   themeBtn.id = "theme-btn";
   themeBtn.onclick = () => setTheme(NEXT_THEME[getTheme()]);
-  bar.append(link("#/search", "🔍", "Search"), themeBtn);
+  bar.append(link("#/search", icon("search"), "Search"), themeBtn);
   showTheme();
   if (!me) return;
   const withBadge = (a, id) => {
@@ -1826,8 +1836,8 @@ function renderUserbar() {
     a.append(badge);
     return a;
   };
-  const bell = withBadge(link("#/notifications", "🔔", "Notifications"), "notif-badge");
-  const chats = withBadge(link("#/messages", "💬", "Messages"), "dm-badge");
+  const bell = withBadge(link("#/notifications", icon("bell"), "Notifications"), "notif-badge");
+  const chats = withBadge(link("#/messages", icon("message-circle"), "Messages"), "dm-badge");
   const prof = link(profileLink(me.username), avatar(me.username, me.avatar, 26), "Your profile");
   const out = el("button", "secondary small", "Log out");
   out.onclick = async () => {
@@ -1837,8 +1847,9 @@ function renderUserbar() {
     location.hash = "#/";
     showView();
   };
-  const admin = me.is_admin ? [withBadge(link("#/admin", "🛡️", "Admin"), "admin-badge")] : [];
-  bar.append(link("#/bookmarks", "🔖", "Bookmarks"), chats, link("#/drive", "🗂️", "Drive"), bell, ...admin, link("#/settings", "⚙️", "Settings"), prof, out);
+  const admin = me.is_admin ? [withBadge(link("#/admin", icon("shield"), "Admin"), "admin-badge")] : [];
+  bar.append(link("#/bookmarks", icon("bookmark"), "Bookmarks"), chats, link("#/drive", icon("folder"), "Drive"), bell, ...admin,
+    link("#/settings", icon("settings"), "Settings"), prof, out);
   checkNotifications();
 }
 
@@ -1911,6 +1922,11 @@ function parseRoute() {
 
 function showView() {
   view = parseRoute();
+  const here = location.hash || "#/";
+  document.querySelectorAll("#userbar .nav-link").forEach((a) => {
+    const href = a.getAttribute("href");
+    a.classList.toggle("active", href !== "#/" && (here === href || here.startsWith(href + "/")));
+  });
   const needsLogin = ["following", "bookmarks", "notifications", "settings", "drive", "inbox", "thread", "admin"]
     .includes(view.name);
   if (view.name === "join") {         // an invite link

@@ -236,7 +236,8 @@ CREATE INDEX IF NOT EXISTS idx_notif_user      ON notifications(user_id, id);
 
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
                 ".js": "text/javascript; charset=utf-8", ".png": "image/png",
-                ".jpg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+                ".jpg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+                ".svg": "image/svg+xml"}   # only our own icons: uploaded SVGs are always downloaded
 IMAGE_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
              "image/webp": ".webp"}
 
@@ -1603,7 +1604,7 @@ def api_send_message(h, username):
 def report_target(db, me, kind, target):
     """(target id, target user id, snapshot text) for something `me` may report."""
     def snap(author, body, atts=()):
-        files = "".join(f"\n📎 {a}" for a in atts)
+        files = "".join(f"\nAttachment: {a}" for a in atts)
         return f"@{author}: {body}{files}"
     if kind == "post":
         r = db.execute("SELECT p.id, p.body, p.user_id, u.username FROM posts p JOIN users u ON u.id = p.user_id "
