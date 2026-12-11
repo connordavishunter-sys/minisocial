@@ -5,7 +5,8 @@ const POLL_MS = 30_000;          // how often to check for new posts / notificat
 const DM_POLL_MS = 4_000;        // how often an open conversation checks for new messages
 const MAX_POST = 2000, MAX_REPLY = 1000, MAX_BIO = 160, MAX_ATTACH = 10, MAX_MESSAGE = 2000;
 
-let me = null;                   // { id, username, bio, avatar } or null
+let me = null;                   // { id, username, bio, avatar, is_admin } or null
+let siteConfig = { signup_mode: "invite", first_user: false };
 let view = { name: "all" };
 let nextBefore = null;           // cursor for "load older posts"
 let newestId = 0;                // newest post shown, for the "new posts" banner
@@ -23,11 +24,27 @@ function el(tag, cls, ...children) {
   return node;
 }
 
+// Lucide icons from static/icons.svg, drawn in the current text colour.
+const SVG_NS = "http://www.w3.org/2000/svg";
+function icon(name) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", `/static/icons.svg#${name}`);
+  svg.append(use);
+  return svg;
+}
+
+// Sent with every request; the server refuses changes without it, which stops
+// other websites from acting as you (they can't add this header).
+const SAME_SITE = { "X-Requested-With": "MiniSocial" };
+
 async function api(path, options = {}) {
-  const opts = { credentials: "same-origin", ...options };
+  const opts = { credentials: "same-origin", ...options, headers: { ...SAME_SITE, ...options.headers } };
   if (opts.json !== undefined) {
     opts.body = JSON.stringify(opts.json);
-    opts.headers = { "Content-Type": "application/json" };
+    opts.headers["Content-Type"] = "application/json";
     delete opts.json;
   }
   const res = await fetch(path, opts);
@@ -79,13 +96,12 @@ function avatarLink(name, url, size) {
 
 function fileIcon(item) {
   const name = item.name.toLowerCase();
-  if (item.kind === "image") return "🖼️";
-  if (item.kind === "video") return "🎬";
-  if (item.kind === "audio") return "🎵";
-  if (/\.(zip|rar|7z|tar|gz|bz2|xz)$/.test(name)) return "🗜️";
-  if (name.endsWith(".pdf")) return "📕";
-  if (item.mime && item.mime.startsWith("text/plain")) return "📄";
-  return "📦";
+  if (item.kind === "image") return icon("image");
+  if (item.kind === "video") return icon("film");
+  if (item.kind === "audio") return icon("music");
+  if (/\.(zip|rar|7z|tar|gz|bz2|xz)$/.test(name)) return icon("file-archive");
+  if (name.endsWith(".pdf") || (item.mime && item.mime.startsWith("text/plain"))) return icon("file-text");
+  return icon("file");
 }
 
 // ======================================================================
@@ -270,7 +286,7 @@ function renderViewer() {
   } else if (it.kind === "audio") {
     const a = el("audio");
     Object.assign(a, { src: it.url, controls: true, autoplay: true });
-    stage.append(el("div", "audio-box", el("div", "big-icon", "🎵"), a));
+    stage.append(el("div", "audio-box", el("div", "big-icon", icon("music")), a));
   } else if (it.mime && it.mime.startsWith("text/plain")) {
     const pre = el("pre", null, "Loading…");
     stage.append(pre);
@@ -309,7 +325,7 @@ function renderAttachments(list, onRemove) {
   const media = list.filter((a) => ["image", "video", "audio"].includes(a.kind));
   const files = list.filter((a) => !media.includes(a));
   const removeBtn = (a) => {
-    const x = el("button", "remove", "✕");
+    const x = el("button", "remove", icon("x"));
     x.type = "button";
     x.title = "Remove";
     x.onclick = (e) => { e.stopPropagation(); onRemove(a); };
@@ -330,9 +346,9 @@ function renderAttachments(list, onRemove) {
       } else if (a.kind === "video") {
         const v = el("video");
         Object.assign(v, { src: a.url + "#t=0.1", preload: "metadata", muted: true, playsInline: true });
-        t.append(v, el("span", "play", "▶"));
+        t.append(v, el("span", "play", icon("play")));
       } else {
-        t.append(el("span", "icon", "🎵"), el("span", "fname", a.name));
+        t.append(icon("music"), el("span", "fname", a.name));
       }
       t.onclick = () => openViewer(media, i);
       if (onRemove) t.append(removeBtn(a));
@@ -344,7 +360,7 @@ function renderAttachments(list, onRemove) {
   if (files.length) {
     const fl = el("div", "file-list");
     for (const a of files) {
-      const dl = el("a", "button secondary small", "⬇ Download");
+      const dl = el("a", "button secondary small", icon("download"), "Download");
       dl.href = a.download;
       dl.download = a.name;
       const chip = el("div", "file-chip", el("span", null, fileIcon(a)), el("span", "fname", a.name),
@@ -356,6 +372,23 @@ function renderAttachments(list, onRemove) {
     box.append(fl);
   }
   return box;
+}
+
+// The formatting bar's buttons, plus Ctrl+B / Ctrl+I, and Ctrl+Enter to submit.
+function wireFormatting(form, ta) {
+  form.querySelectorAll("[data-fmt]").forEach((b) => {
+    b.onclick = () => { applyFormat(ta, b.dataset.fmt); ta.dispatchEvent(new Event("input")); };
+  });
+  ta.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    const k = e.key.toLowerCase();
+    if (k === "b" || k === "i") {
+      e.preventDefault();
+      applyFormat(ta, k === "b" ? "bold" : "italic");
+      ta.dispatchEvent(new Event("input"));
+    }
+    if (k === "enter") { e.preventDefault(); form.requestSubmit(); }
+  });
 }
 
 // ======================================================================
@@ -378,13 +411,7 @@ function makeComposer({ placeholder = "", maxLen, submitLabel = "Post", value = 
   ta.addEventListener("input", updateCount);
   updateCount();
 
-  form.querySelectorAll("[data-fmt]").forEach((b) => { b.onclick = () => applyFormat(ta, b.dataset.fmt); });
-  ta.addEventListener("keydown", (e) => {
-    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-    const k = e.key.toLowerCase();
-    if (k === "b" || k === "i") { e.preventDefault(); applyFormat(ta, k === "b" ? "bold" : "italic"); }
-    if (k === "enter") { e.preventDefault(); form.requestSubmit(); }
-  });
+  wireFormatting(form, ta);
 
   let files = [];
   const pending = $(".pending", form);
@@ -441,6 +468,7 @@ function uploadFile(file, parent, path, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/drive/upload?${new URLSearchParams({ parent: parent ?? "", path })}`);
+    xhr.setRequestHeader("X-Requested-With", SAME_SITE["X-Requested-With"]);
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
     xhr.onload = () => {
       let data = {};
@@ -514,14 +542,14 @@ function createDrive(root, { mode, onNavigate = null, onSelectionChange = null }
       row.append(cb);
     }
     const ico = el("span", "ico");
-    if (item.is_folder) ico.textContent = "📁";
+    if (item.is_folder) ico.append(icon("folder"));
     else if (item.kind === "image") {
       const img = el("img");
       img.src = item.url;
       img.alt = "";
       img.loading = "lazy";
       ico.append(img);
-    } else ico.textContent = fileIcon(item);
+    } else ico.append(fileIcon(item));
     row.append(ico, el("span", "name", item.name),
       el("span", "muted size", item.is_folder ? "" : fmtSize(item.size)),
       el("span", "muted date", new Date(item.updated_at * 1000).toLocaleDateString()));
@@ -552,14 +580,14 @@ function createDrive(root, { mode, onNavigate = null, onSelectionChange = null }
       b.onclick = (e) => { e.stopPropagation(); fn(); };
       box.append(b);
     };
-    const dl = el("a", null, "⬇");
+    const dl = el("a", null, icon("download"));
     dl.href = item.download;
     dl.download = item.is_folder ? item.name + ".zip" : item.name;
     dl.title = item.is_folder ? "Download as .zip" : "Download";
     dl.onclick = (e) => e.stopPropagation();
     box.append(dl);
-    if (item.editable) action("📝", "Edit text", () => openTextEditor({ item, onSaved: refresh }));
-    action("✏️", "Rename", async () => {
+    if (item.editable) action(icon("file-text"), "Edit text", () => openTextEditor({ item, onSaved: refresh }));
+    action(icon("pencil"), "Rename", async () => {
       const name = prompt("New name", item.name);
       if (!name || name === item.name) return;
       try {
@@ -567,7 +595,7 @@ function createDrive(root, { mode, onNavigate = null, onSelectionChange = null }
         refresh();
       } catch (err) { alert(err.message); }
     });
-    action("🗑️", "Delete", async () => {
+    action(icon("trash-2"), "Delete", async () => {
       const what = item.is_folder ? `the folder "${item.name}" and everything in it` : `"${item.name}"`;
       if (!confirm(`Delete ${what}?\n\nPosts that already use these files keep their copies.`)) return;
       try {
@@ -751,7 +779,8 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "ArrowLeft") stepViewer(-1);
     else if (e.key === "ArrowRight") stepViewer(1);
   } else if (e.key === "Escape") {
-    if (!$("#text-editor").hidden) closeTextEditor();
+    if (!$("#welcome").hidden) { if (!$("#welcome").dataset.first) closeWelcome(); }
+    else if (!$("#text-editor").hidden) closeTextEditor();
     else if (!$("#picker").hidden) closePicker([]);
   }
 });
@@ -759,6 +788,16 @@ document.addEventListener("keydown", (e) => {
 // ======================================================================
 // Posts and replies
 // ======================================================================
+async function report(kind, target, what) {
+  const reason = prompt(`Report this ${what} to the site admin?\n\nThe admin will see a copy of it. ` +
+    "Optionally say what's wrong:", "");
+  if (reason === null) return;
+  try {
+    await api("/api/reports", { method: "POST", json: { kind, target, reason } });
+    alert("Thanks. An admin will look at it.");
+  } catch (err) { alert(err.message); }
+}
+
 function removeAttachmentFrom(owner, redraw) {
   return async (a) => {
     if (!confirm(`Remove "${a.name}"?`)) return;
@@ -784,18 +823,25 @@ function renderReply(r, onDeleted) {
   drawAtt();
   main.append(slot);
   const li = el("li", null, avatarLink(r.author, r.avatar, 30), main);
-  if (r.mine) {
+  const acts = el("div", "actions");
+  if (me && !r.mine) {
+    const rep = el("button", "link danger", icon("flag"), "Report");
+    rep.onclick = () => report("reply", r.id, "reply");
+    acts.append(rep);
+  }
+  if (r.mine || me?.is_admin) {
     const del = el("button", "link danger", "Delete");
     del.onclick = async () => {
-      if (!confirm("Delete this reply?")) return;
+      if (!confirm(r.mine ? "Delete this reply?" : `Delete @${r.author}'s reply as admin?`)) return;
       try {
         await api(`/api/replies/${r.id}`, { method: "DELETE" });
         li.remove();
         onDeleted();
       } catch (err) { alert(err.message); }
     };
-    main.append(el("div", "actions", del));
+    acts.append(del);
   }
+  if (acts.children.length) main.append(acts);
   return li;
 }
 
@@ -833,7 +879,6 @@ function renderPost(post, { openReplies = false } = {}) {
   const likeBtn = $(".like", node);
   const setLike = (liked, count) => {
     likeBtn.classList.toggle("liked", liked);
-    likeBtn.firstChild.textContent = liked ? "♥ " : "♡ ";
     $(".like-count", node).textContent = count;
   };
   setLike(post.liked, post.like_count);
@@ -849,7 +894,7 @@ function renderPost(post, { openReplies = false } = {}) {
   const saveBtn = $(".bookmark", node);
   const setSaved = (saved) => {
     saveBtn.classList.toggle("saved", saved);
-    saveBtn.textContent = saved ? "★ Saved" : "☆ Save";
+    $("span", saveBtn).textContent = saved ? "Saved" : "Save";
     saveBtn.title = saved ? "Remove from bookmarks" : "Bookmark";
   };
   setSaved(post.bookmarked);
@@ -884,10 +929,14 @@ function renderPost(post, { openReplies = false } = {}) {
   };
 
   // Delete
+  const reportBtn = $(".report", node);
+  reportBtn.hidden = !me || post.mine;
+  reportBtn.onclick = () => report("post", post.id, "post");
+
   const delBtn = $(".delete", node);
-  delBtn.hidden = !post.mine;
+  delBtn.hidden = !post.mine && !me?.is_admin;
   delBtn.onclick = async () => {
-    if (!confirm("Delete this post?")) return;
+    if (!confirm(post.mine ? "Delete this post?" : `Delete @${post.author}'s post as admin?`)) return;
     try {
       await api(`/api/posts/${post.id}`, { method: "DELETE" });
       if (view.name === "post") { location.hash = "#/"; return; }
@@ -957,7 +1006,7 @@ function showEmpty() {
     user: "No posts yet.",
     tag: "No posts with this hashtag yet.",
     search: view.q ? "No posts match your search." : "Type something to search.",
-    bookmarks: "No bookmarks yet. Press ☆ Save on a post to keep it here.",
+    bookmarks: "No bookmarks yet. Press Save on a post to keep it here.",
   }[view.name] || "No posts yet. Be the first!";
   empty.hidden = false;
 }
@@ -1037,7 +1086,7 @@ async function checkForNew() {
     if (token !== loadToken) return;
     const banner = $("#new-banner");
     banner.hidden = count === 0;
-    banner.textContent = `↑ Show ${count} new post${count === 1 ? "" : "s"}`;
+    banner.replaceChildren(icon("arrow-up"), `Show ${count} new post${count === 1 ? "" : "s"}`);
   } catch { /* offline or server restarting: try again next time */ }
 }
 
@@ -1051,9 +1100,12 @@ function setBadge(n, id = "#notif-badge") {
 async function checkNotifications() {
   if (!me || document.hidden) return;
   try {
-    const { count, messages } = await api("/api/notifications/unread");
+    const { count, messages, reports } = await api("/api/notifications/unread");
     setBadge(count);
     setBadge(messages, "#dm-badge");
+    setBadge(reports || 0, "#admin-badge");
+    const rc = $("#admin-report-count");
+    if (rc) rc.textContent = reports ? String(reports) : "";
     if (view.name === "inbox" && messages !== lastInboxUnread) loadInbox(false);
     lastInboxUnread = messages;
   } catch { /* try again later */ }
@@ -1078,12 +1130,33 @@ async function loadProfile(username) {
     $("#stat-followers").textContent = user.follower_count;
     $("#stat-following").textContent = user.following_count;
 
+    const blocked = user.blocked_by_me || user.blocks_me || user.suspended;
+    const notice = $("#profile-notice");
+    notice.textContent = user.suspended ? `@${user.username}'s account has been suspended by an admin.`
+      : user.blocked_by_me
+      ? `You blocked @${user.username}. Neither of you can see the other's posts or send messages.`
+      : user.blocks_me ? `@${user.username} has blocked you.`
+      : user.muted_by_me ? `You muted @${user.username}. Their posts stay out of your feeds, and their notifications and messages are silent. They aren't told.`
+      : "";
+    notice.hidden = !notice.textContent || (!me && !user.suspended);
+    $("#profile-name").append(...(user.is_admin ? [el("span", "pill admin", "admin")] : []));
+    $("#report-user-btn").onclick = () => report("user", user.username, "account");
+    $("#profile-actions").hidden = !me || user.is_me;
+    const muteBtn = $("#mute-btn"), blockBtn = $("#block-btn");
+    muteBtn.replaceChildren(icon(user.muted_by_me ? "volume-2" : "volume-x"), user.muted_by_me ? "Unmute" : "Mute");
+    blockBtn.replaceChildren(icon("ban"), user.blocked_by_me ? "Unblock" : "Block");
+    muteBtn.onclick = () => toggleRelation(user.username, "mute");
+    blockBtn.onclick = () => {
+      if (!user.blocked_by_me && !confirm(`Block @${user.username}? You'll unfollow each other, and neither of you will see the other's posts or be able to message.`)) return;
+      toggleRelation(user.username, "block");
+    };
+
     const msgBtn = $("#message-btn");
-    msgBtn.hidden = !me || user.is_me;
+    msgBtn.hidden = !me || user.is_me || blocked;
     msgBtn.href = `#/messages/${encodeURIComponent(user.username)}`;
 
     const btn = $("#follow-btn");
-    btn.hidden = !me || user.is_me;
+    btn.hidden = !me || user.is_me || blocked;
     const setFollow = (on) => {
       btn.textContent = on ? "Following" : "Follow";
       btn.classList.toggle("following", on);
@@ -1105,7 +1178,37 @@ async function loadProfile(username) {
     $("#profile-bio").replaceChildren();
     $("#follow-btn").hidden = true;
     $("#message-btn").hidden = true;
+    $("#profile-actions").hidden = $("#profile-notice").hidden = true;
   }
+}
+
+async function toggleRelation(username, kind) {
+  try {
+    await api(`/api/users/${encodeURIComponent(username)}/${kind}`, { method: "POST" });
+  } catch (err) { return alert(err.message); }
+  if (view.name === "user") { loadProfile(view.user); loadFeed(); }
+  if (view.name === "settings") loadRelations();
+  checkNotifications();
+}
+
+async function loadRelations() {
+  const box = $("#relations");
+  box.replaceChildren(el("p", "muted", "Loading…"));
+  try {
+    const { blocked, muted } = await api("/api/me/relations");
+    box.replaceChildren();
+    const row = (u, label, kind) => {
+      const name = el("a", null, "@" + u.username);
+      name.href = profileLink(u.username);
+      const undo = el("button", "secondary small", kind === "block" ? "Unblock" : "Unmute");
+      undo.onclick = () => toggleRelation(u.username, kind);
+      return el("div", "relation", avatar(u.username, u.avatar, 32),
+        el("div", "grow", name, " ", el("span", "muted", label)), undo);
+    };
+    blocked.forEach((u) => box.append(row(u, "blocked", "block")));
+    muted.forEach((u) => box.append(row(u, "muted", "mute")));
+    if (!blocked.length && !muted.length) box.append(el("p", "muted", "You haven't blocked or muted anyone."));
+  } catch (err) { box.replaceChildren(el("p", "error", err.message)); }
 }
 
 const VERBS = {
@@ -1143,7 +1246,7 @@ async function loadNotifications() {
 }
 
 function setMsg(id, text, ok) {
-  const m = $(id);
+  const m = typeof id === "string" ? $(id) : id;
   m.textContent = text;
   m.className = "msg " + (ok ? "ok" : "bad");
 }
@@ -1155,6 +1258,7 @@ function loadSettings() {
   $("#bio-input").value = me.bio;
   $("#bio-counter").textContent = `${me.bio.length}/${MAX_BIO}`;
   for (const id of ["#bio-msg", "#password-msg", "#delete-msg"]) $(id).textContent = "";
+  loadRelations();
 }
 
 $("#avatar-input").addEventListener("change", async (e) => {
@@ -1222,7 +1326,8 @@ $("#delete-form").addEventListener("submit", async (e) => {
 // Direct messages
 // ======================================================================
 let lastInboxUnread = -1;
-const dm = { user: null, messages: [], hasMore: false, seenUpto: 0, busy: false };
+const dm = { user: null, messages: [], hasMore: false, seenUpto: 0, since: 0, busy: false,
+             canSend: false, editing: null, editor: null };
 
 async function loadInbox(showLoading = true) {
   const box = $("#inbox-list");
@@ -1235,11 +1340,14 @@ async function loadInbox(showLoading = true) {
       box.append(el("p", "muted center", "No conversations yet. Start one above, or press Message on someone's profile."));
     }
     for (const c of conversations) {
-      const snippet = (c.last.mine ? "You: " : "") + stripMarkdown(c.last.body);
+      const text = stripMarkdown(c.last.body);
+      const snippet = el("div", "snippet", c.last.mine ? "You: " : "", c.last.deleted ? el("i", null, "Message deleted") : text ||
+        (c.last.files ? el("span", null, icon("paperclip"), c.last.files === 1 ? " Attachment" : ` ${c.last.files} attachments`) : ""));
       const top = el("div", "top", el("strong", null, "@" + c.username),
-        el("span", "muted", timeAgo(c.last.created_at)));
+        el("span", "muted", timeAgo(c.last.created_at)),
+        c.blocked ? el("span", "flag", icon("ban"), " Blocked") : c.muted ? el("span", "flag", icon("volume-x"), " Muted") : null);
       const a = el("a", "card convo" + (c.unread ? " unread" : ""), avatar(c.username, c.avatar, 44),
-        el("div", "grow", top, el("div", "snippet", snippet)),
+        el("div", "grow", top, snippet),
         c.unread ? el("span", "count", c.unread > 99 ? "99+" : String(c.unread)) : null);
       a.href = `#/messages/${encodeURIComponent(c.username)}`;
       box.append(a);
@@ -1274,17 +1382,53 @@ function drawThread(mode) {
   const fromBottom = scroller.scrollHeight - scroller.scrollTop;
   const nearBottom = fromBottom - scroller.clientHeight < 80;
   const list = $("#thread-list");
+  // Redrawing detaches the edit box; remember the cursor so typing isn't interrupted.
+  const editing = dm.editor && dm.editor.contains(document.activeElement) ? document.activeElement : null;
+  const caret = editing && [editing.selectionStart, editing.selectionEnd];
   list.replaceChildren();
   let day = "";
-  const lastMine = dm.messages.findLast((m) => m.mine);
+  const lastMine = dm.messages.findLast((m) => m.mine && !m.deleted);
   for (const m of dm.messages) {
     const d = dayLabel(m.created_at);
     if (d !== day) { list.append(el("div", "dm-day", d)); day = d; }
+    const row = el("div", "dm" + (m.mine ? " mine" : ""));
+    list.append(row);
+    if (m.deleted) {
+      row.append(el("div", "bubble deleted", icon("ban"), "Message deleted"), el("div", "when", clock(m.created_at)));
+      continue;
+    }
     let when = clock(m.created_at);
     if (m === lastMine && m.id <= dm.seenUpto) when += " · Seen";
-    const bubble = el("div", "bubble rich", renderRich(m.body));
-    bubble.title = new Date(m.created_at * 1000).toLocaleString();
-    list.append(el("div", "dm" + (m.mine ? " mine" : ""), bubble, el("div", "when", when)));
+    const whenEl = el("div", "when", when);
+    if (m.edited_at) {
+      const ed = el("span", "edited", " · Edited");
+      ed.title = "Edited " + new Date(m.edited_at * 1000).toLocaleString();
+      whenEl.append(ed);
+    }
+    const action = (label, title, onclick) => {
+      const b = el("button", "link act", label);
+      b.title = title;
+      b.onclick = onclick;
+      whenEl.append(el("span", "act", " · "), b);
+    };
+    if (m.mine && dm.editing !== m.id) {
+      if (dm.canSend) action("Edit", "Edit this message", () => editMessage(m));
+      action("Delete", "Delete this message for both of you", () => deleteMessage(m));
+    } else if (!m.mine) {
+      action("Report", "Report this message to the site admin", () => report("message", m.id, "message"));
+    }
+    if (dm.editing === m.id) row.append(dm.editor);
+    else if (m.body) {
+      const bubble = el("div", "bubble rich", renderRich(m.body));
+      bubble.title = new Date(m.created_at * 1000).toLocaleString();
+      row.append(bubble);
+    }
+    if (m.attachments?.length) row.append(el("div", "dm-files", renderAttachments(m.attachments, null)));
+    row.append(whenEl);
+  }
+  if (editing && editing.isConnected) {
+    editing.focus({ preventScroll: true });
+    editing.setSelectionRange(...caret);
   }
   $("#thread-empty").hidden = dm.messages.length > 0;
   $("#thread-more").hidden = !dm.hasMore;
@@ -1292,25 +1436,78 @@ function drawThread(mode) {
   else if (mode === "keep") scroller.scrollTop = scroller.scrollHeight - fromBottom;
 }
 
+// Edits happen in place: the bubble becomes a small composer until saved or cancelled.
+function editMessage(m) {
+  dm.editing = m.id;
+  dm.editor = makeComposer({
+    value: m.body, maxLen: MAX_MESSAGE, submitLabel: "Save", attach: false, rows: 2,
+    cancel: stopEditing,
+    onSubmit: async (body) => {
+      const r = await api(`/api/message/${m.id}`, { method: "PATCH", json: { body: body.trim() } });
+      Object.assign(m, r.message);
+      stopEditing();
+    },
+  });
+  dm.editor.classList.add("dm-edit");
+  dm.editor.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") stopEditing();
+    // Enter saves, like Enter sends in the message box; Shift+Enter is a new line
+    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.isComposing) {
+      e.preventDefault();
+      dm.editor.requestSubmit();
+    }
+  });
+  drawThread();
+  dm.editor.focusText();
+}
+
+function stopEditing() {
+  if (dm.editing === null) return;
+  dm.editing = dm.editor = null;
+  drawThread();
+  dmText.focus();
+}
+
+async function deleteMessage(m) {
+  if (!confirm("Delete this message for both of you?\n\nAny files in it are removed too.")) return;
+  try {
+    const r = await api(`/api/message/${m.id}`, { method: "DELETE" });
+    Object.assign(m, r.message);
+    if (dm.editing === m.id) stopEditing();
+    drawThread();
+  } catch (err) { alert(err.message); }
+}
+
 async function openThread(username) {
-  Object.assign(dm, { user: null, messages: [], hasMore: false, seenUpto: 0 });
+  Object.assign(dm, { user: null, messages: [], hasMore: false, seenUpto: 0, since: 0,
+                      canSend: false, editing: null, editor: null });
   const who = $("#thread-who");
   who.replaceChildren(el("span", "muted", "Loading…"));
   $("#thread-list").replaceChildren();
   $("#thread-empty").hidden = $("#thread-more").hidden = true;
   $("#dm-error").textContent = "";
+  $("#dm-notice").hidden = $("#thread-muted").hidden = true;
+  dmFiles = [];
+  drawDmPending();
   const form = $("#dm-form");
   form.hidden = true;
   try {
     const r = await api(`/api/messages/${encodeURIComponent(username)}`);
     if (view.name !== "thread" || view.user !== username) return;
-    Object.assign(dm, { user: r.user, messages: r.messages, hasMore: r.has_more, seenUpto: r.seen_upto });
+    Object.assign(dm, { user: r.user, messages: r.messages, hasMore: r.has_more, seenUpto: r.seen_upto, since: r.now });
     who.replaceChildren(avatar(r.user.username, r.user.avatar, 32), "@" + r.user.username);
     who.href = profileLink(r.user.username);
-    form.hidden = r.user.is_me;
-    if (r.user.is_me) $("#dm-error").textContent = "You can't message yourself.";
+    const u = r.user, canSend = !u.is_me && !u.blocked_by_me && !u.blocks_me;
+    dm.canSend = canSend;
+    form.hidden = !canSend;
+    $("#thread-muted").hidden = !u.muted_by_me;
+    const notice = u.is_me ? "You can't message yourself."
+      : u.blocked_by_me ? `You blocked @${u.username}, so neither of you can send messages. Unblock them from their profile to chat again.`
+      : u.blocks_me ? "You can't reply to this conversation." : "";
+    $("#dm-notice").textContent = notice;
+    $("#dm-notice").hidden = !notice;
     drawThread("bottom");
-    if (!r.user.is_me) form.elements.body.focus();
+    if (canSend) form.elements.body.focus();
     checkNotifications();   // the badge drops now that these are read
   } catch (err) {
     who.replaceChildren(el("span", "error", err.message));
@@ -1327,17 +1524,48 @@ $("#thread-more").onclick = async () => {
   } catch (err) { alert(err.message); }
 };
 
+// Files picked for the next message. They're copied into the message, so they stay
+// private to the two of you even if you later delete them from your Drive.
+let dmFiles = [];
+function drawDmPending() {
+  const box = $("#dm-pending");
+  box.replaceChildren();
+  if (dmFiles.length) {
+    box.append(renderAttachments(dmFiles, (a) => { dmFiles = dmFiles.filter((f) => f !== a); drawDmPending(); }));
+  }
+}
+$("#dm-attach").onclick = async () => {
+  const picked = await pickFromDrive();
+  for (const p of picked) if (!dmFiles.some((f) => f.id === p.id)) dmFiles.push(p);
+  if (dmFiles.length > MAX_ATTACH) {
+    dmFiles = dmFiles.slice(0, MAX_ATTACH);
+    alert(`You can attach up to ${MAX_ATTACH} files.`);
+  }
+  drawDmPending();
+  dmText.focus();
+};
+
 async function pollThread() {
   if (view.name !== "thread" || !dm.user || dm.user.is_me || document.hidden || dm.busy) return;
   const name = dm.user.username;
   const after = dm.messages.length ? dm.messages[dm.messages.length - 1].id : 0;
   dm.busy = true;
   try {
-    const r = await api(`/api/messages/${encodeURIComponent(name)}` + (after ? `?after=${after}` : ""));
+    const r = await api(`/api/messages/${encodeURIComponent(name)}` +
+                        (after ? `?after=${after}&since=${dm.since}` : ""));
     if (view.name !== "thread" || dm.user?.username !== name) return;
-    const known = new Set(dm.messages.map((m) => m.id));
-    const fresh = r.messages.filter((m) => !known.has(m.id));
-    if (fresh.length || r.seen_upto !== dm.seenUpto) {
+    dm.since = r.now;
+    const byId = new Map(dm.messages.map((m) => [m.id, m]));
+    const fresh = r.messages.filter((m) => !byId.has(m.id));
+    let changed = false;
+    for (const c of r.changed || []) {
+      const m = byId.get(c.id);
+      if (!m || (m.edited_at === c.edited_at && m.deleted === c.deleted)) continue;
+      Object.assign(m, c);
+      changed = true;
+      if (c.deleted && dm.editing === c.id) dm.editing = dm.editor = null;
+    }
+    if (fresh.length || changed || r.seen_upto !== dm.seenUpto) {
       dm.messages.push(...fresh);
       dm.seenUpto = r.seen_upto;
       drawThread();
@@ -1349,6 +1577,7 @@ async function pollThread() {
 setInterval(pollThread, DM_POLL_MS);
 
 const dmText = $("#dm-form").elements.body;
+wireFormatting($("#dm-form"), dmText);
 const fitDmText = () => { dmText.style.height = "auto"; dmText.style.height = dmText.scrollHeight + 2 + "px"; };
 dmText.addEventListener("input", fitDmText);
 dmText.addEventListener("keydown", (e) => {
@@ -1363,14 +1592,16 @@ $("#dm-form").addEventListener("submit", async (e) => {
   const body = dmText.value.trim();
   const err = $("#dm-error");
   err.textContent = "";
-  if (!body || !dm.user) return;
+  if ((!body && !dmFiles.length) || !dm.user) return;
   if (body.length > MAX_MESSAGE) return (err.textContent = `Messages are limited to ${MAX_MESSAGE} characters`);
-  const button = $("#dm-form button");
+  const button = $("#dm-form button[type=submit]");
   button.disabled = true;
   try {
     const { message } = await api(`/api/messages/${encodeURIComponent(dm.user.username)}`,
-      { method: "POST", json: { body } });
+      { method: "POST", json: { body, attachments: dmFiles.map((f) => f.id) } });
     if (!dm.messages.some((m) => m.id === message.id)) dm.messages.push(message);
+    dmFiles = [];
+    drawDmPending();
     dmText.value = "";
     fitDmText();
     drawThread("bottom");
@@ -1380,9 +1611,271 @@ $("#dm-form").addEventListener("submit", async (e) => {
 });
 
 // ======================================================================
+// Admin: reports, users, invites, site settings and backups
+// ======================================================================
+const adminState = { reportStatus: "open", userQuery: "" };
+const when = (t) => new Date(t * 1000).toLocaleString(undefined,
+  { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+const userLink = (name) => {
+  if (!name) return el("span", "muted", "(deleted account)");
+  const a = el("a", null, "@" + name);
+  a.href = profileLink(name);
+  return a;
+};
+const btn = (label, cls, onclick) => {
+  const b = el("button", cls, ...[].concat(label));   // label: text, an icon, or a list of both
+  b.type = "button";
+  b.onclick = async () => {
+    b.disabled = true;
+    try { await onclick(); } catch (err) { alert(err.message); }
+    b.disabled = false;
+  };
+  return b;
+};
+
+function loadAdmin(tab) {
+  document.querySelectorAll("#admin-tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
+  const body = $("#admin-body");
+  if (!me.is_admin) return body.replaceChildren(el("p", "error", "Only admins can see this page."));
+  body.replaceChildren(el("p", "muted center", "Loading…"));
+  ({ reports: adminReports, users: adminUsers, invites: adminInvites, site: adminSite })[tab](body)
+    .catch((err) => body.replaceChildren(el("p", "error", err.message)));
+}
+
+async function adminReports(body) {
+  const status = adminState.reportStatus;
+  const { reports } = await api(`/api/admin/reports?status=${status}`);
+  const tabs = el("div", "subtabs");
+  for (const [key, label] of [["open", "Open"], ["resolved", "Resolved"]]) {
+    tabs.append(btn(label, "secondary small" + (key === status ? " active" : ""), () => {
+      adminState.reportStatus = key;
+      return adminReports(body);
+    }));
+  }
+  body.replaceChildren(tabs);
+  if (!reports.length) body.append(el("p", "muted center", status === "open" ? "No open reports." : "Nothing resolved yet."));
+  const what = { post: "Post", reply: "Reply", message: "Direct message", user: "Account" };
+  for (const r of reports) {
+    const head = el("div", "head", el("strong", null, what[r.kind]), " by ", userLink(r.target_user),
+      r.target_suspended ? el("span", "pill bad", "suspended") : null,
+      el("span", "muted", ` · reported by `), userLink(r.reporter), el("span", "muted", ` · ${when(r.created_at)}`));
+    const card = el("div", "card report-card", head);
+    if (r.reason) card.append(el("p", "reason", "“" + r.reason + "”"));
+    card.append(el("div", "snapshot", r.snapshot));
+    if (!r.exists) card.append(el("p", "muted", r.kind === "user" ? "This account no longer exists." : "This has already been deleted."));
+    if (r.kind === "post" && r.exists) {
+      const open = el("a", "muted", "Open post");
+      open.href = `#/p/${r.target_id}`;
+      card.append(open);
+    }
+    if (status === "open") {
+      const act = (action) => async () => {
+        if (action !== "dismiss" && !confirm(`${action === "delete" ? "Delete this" : action === "suspend" ? "Suspend @" + r.target_user : "Delete this and suspend @" + r.target_user}?`)) return;
+        await api(`/api/admin/reports/${r.id}`, { method: "POST", json: { action } });
+        checkNotifications();
+        await adminReports(body);
+      };
+      const acts = el("div", "admin-actions");
+      if (r.exists && r.kind !== "user") acts.append(btn([icon("trash-2"), "Delete it"], "danger-btn small", act("delete")));
+      if (r.target_user && !r.target_suspended) acts.append(btn(`Suspend @${r.target_user}`, "danger-btn small", act("suspend")));
+      if (r.exists && r.kind !== "user" && r.target_user && !r.target_suspended) {
+        acts.append(btn("Delete + suspend", "danger-btn small", act("delete+suspend")));
+      }
+      acts.append(btn("Dismiss (no action)", "secondary small", act("dismiss")));
+      card.append(acts);
+    } else {
+      card.append(el("p", "muted", `${r.resolution} by @${r.resolver || "?"} · ${when(r.resolved_at)}`));
+    }
+    body.append(card);
+  }
+}
+
+async function adminUsers(body) {
+  const { users } = await api(`/api/admin/users?${new URLSearchParams({ q: adminState.userQuery })}`);
+  const search = el("input");
+  Object.assign(search, { type: "search", placeholder: "Find a user", value: adminState.userQuery });
+  let t;
+  search.oninput = () => {
+    clearTimeout(t);
+    t = setTimeout(() => { adminState.userQuery = search.value.trim(); adminUsers(body).then(() => $("#admin-body input").focus()); }, 300);
+  };
+  const card = el("div", "card", search);
+  for (const u of users) {
+    const isMe = u.username.toLowerCase() === me.username.toLowerCase();
+    const info = el("div", "grow", userLink(u.username),
+      u.is_admin ? el("span", "pill admin", "admin") : null,
+      u.suspended ? el("span", "pill bad", "suspended") : null,
+      el("div", "muted", `Joined ${new Date(u.joined * 1000).toLocaleDateString()} · ${u.posts} posts` +
+        (u.invited_by ? ` · invited by @${u.invited_by}` : "") + (u.reports ? ` · reported ${u.reports}×` : "")));
+    const btns = el("div", "btns");
+    const patch = (json, question) => async () => {
+      if (question && !confirm(question)) return;
+      await api(`/api/admin/users/${encodeURIComponent(u.username)}`, { method: "PATCH", json });
+      await adminUsers(body);
+    };
+    const row = el("div", "admin-user", avatar(u.username, u.avatar, 36), info, btns);
+    if (isMe) btns.append(el("span", "muted", "you"));
+    else {
+      if (!u.is_admin && !u.suspended) {
+        btns.append(btn("Reset password", "secondary small", async () => {
+          if (!confirm(`Make a password reset link for @${u.username}?\n\nAnyone with the link can set a new ` +
+                       "password for this account, so only send it to them privately. Any earlier link stops working.")) return;
+          try {
+            const r = await api(`/api/admin/users/${encodeURIComponent(u.username)}/reset-link`, { method: "POST" });
+            const link = `${location.origin}/#/reset/${r.token}`;
+            const field = el("input", "mono");
+            Object.assign(field, { value: link, readOnly: true });
+            field.onfocus = () => field.select();
+            row.after(el("div", "reset-box",
+              el("p", null, `Send this to @${u.username} privately. It works once, for ${r.hours} hours, ` +
+                 "and logs them out everywhere else."),
+              el("div", "row", field, copyButton(link, "reset link"))));
+          } catch (err) { alert(err.message); }
+        }));
+      }
+      if (!u.is_admin) {
+        btns.append(u.suspended
+          ? btn("Unsuspend", "secondary small", patch({ suspended: false }))
+          : btn("Suspend", "danger-btn small", patch({ suspended: true },
+              `Suspend @${u.username}? They're logged out, can't log back in, and their posts, replies and profile are hidden.`)));
+      }
+      if (!u.suspended) {
+        btns.append(u.is_admin
+          ? btn("Remove admin", "secondary small", patch({ admin: false }, `Remove @${u.username}'s admin role?`))
+          : btn("Make admin", "secondary small", patch({ admin: true },
+              `Make @${u.username} an admin? Admins can see reports, delete anything, suspend people and change site settings.`)));
+      }
+    }
+    card.append(row);
+  }
+  if (!users.length) card.append(el("p", "muted", "No users match."));
+  body.replaceChildren(card);
+}
+
+const inviteLink = (code) => `${location.origin}/#/join/${code}`;
+
+function copyButton(text, what = "invite link") {
+  return btn("Copy link", "secondary small", async () => {
+    try { await navigator.clipboard.writeText(text); alert(`The ${what} is copied.`); }
+    catch { prompt(`Copy this ${what}:`, text); }
+  });
+}
+
+async function adminInvites(body) {
+  const { invites } = await api("/api/admin/invites");
+  const form = el("form", "invite-form");
+  const field = (name, placeholder, type = "text") => {
+    const i = el("input");
+    Object.assign(i, { name, placeholder, type });
+    if (type === "number") i.min = 1;
+    return i;
+  };
+  form.append(field("max_uses", "Uses (1)", "number"), field("days", "Expires in days", "number"),
+    field("note", "Note, e.g. who it's for"), el("button", null, "Create invite"));
+  const fresh = el("div", "new-invite");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const f = form.elements;
+    try {
+      const { invite } = await api("/api/admin/invites", { method: "POST",
+        json: { max_uses: f.max_uses.value, days: f.days.value, note: f.note.value } });
+      await adminInvites(body);
+      const link = inviteLink(invite.code);
+      $(".new-invite", body).replaceChildren(el("p", "notice", "New invite: ", el("code", null, link), " ", copyButton(link)));
+    } catch (err) { alert(err.message); }
+  };
+  const card = el("div", "card", el("h3", null, "Create an invite"),
+    el("p", "muted", "Send the link to someone you want to join. Each use creates one account."), form, fresh);
+  const list = el("div", "card", el("h3", null, "Invites"));
+  for (const i of invites) {
+    const pill = el("span", "pill " + (i.status === "active" ? "ok" : "bad"), i.status);
+    const row = el("div", "invite-row", el("code", null, i.code), pill,
+      el("span", "muted", ` · used ${i.uses}/${i.max_uses}` + (i.expires_at ? ` · expires ${when(i.expires_at)}` : "") +
+        (i.note ? ` · ${i.note}` : "") + (i.created_by ? ` · by @${i.created_by}` : "")));
+    if (i.status === "active") {
+      row.append(" ", copyButton(inviteLink(i.code)), " ", btn("Revoke", "link danger", async () => {
+        if (!confirm("Revoke this invite? Nobody else can use it.")) return;
+        await api(`/api/admin/invites/${encodeURIComponent(i.code)}`, { method: "DELETE" });
+        await adminInvites(body);
+      }));
+    }
+    list.append(row);
+  }
+  if (!invites.length) list.append(el("p", "muted", "No invites yet."));
+  body.replaceChildren(card, list);
+}
+
+async function adminSite(body) {
+  const o = await api("/api/admin");
+  const stats = el("div", "stat-grid",
+    ...[["Accounts", o.users], ["Suspended", o.suspended], ["Posts", o.posts], ["Open reports", o.open_reports]]
+      .map(([label, n]) => el("div", null, el("strong", null, String(n)), el("span", "muted", label))));
+
+  const modes = el("div", "segmented");
+  const labels = { invite: "Invite only", open: "Anyone", closed: "Closed" };
+  for (const m of ["invite", "open", "closed"]) {
+    modes.append(btn(labels[m], m === o.signup_mode ? "active" : "", async () => {
+      await api("/api/admin/settings", { method: "PATCH", json: { signup_mode: m } });
+      siteConfig.signup_mode = m;
+      await adminSite(body);
+    }));
+  }
+  const signup = el("div", "card", el("h3", null, "Who can sign up"), modes,
+    el("p", "muted", { invite: "People need an invite link from the Invites tab.",
+      open: "Anyone who finds the site can make an account. Not recommended once it's on the internet.",
+      closed: "Nobody new can sign up. Existing members can still log in." }[o.signup_mode]));
+
+  const b = o.backup;
+  const backups = el("div", "card", el("h3", null, "Backups"),
+    el("p", null, b.last ? `Last backup: ${when(b.last)} (${b.count} kept)` : "No backups yet."),
+    el("p", "muted", b.every_hours > 0
+      ? `Automatic: every ${b.every_hours} hours, keeping the newest ${b.keep}.` : "Automatic backups are off (BACKUP_EVERY_HOURS=0)."),
+    el("p", "muted", "Saved to: ", el("code", null, b.dir)),
+    el("p", "muted", "Tip: set BACKUP_DIR to a USB drive or a synced folder so a backup survives losing the laptop. See HOSTING.md."),
+    btn("Back up now", "secondary", async () => {
+      await api("/api/admin/backup", { method: "POST" });
+      await adminSite(body);
+      alert("Backup saved.");
+    }));
+  const proxy = el("div", "card", el("h3", null, "Internet access"),
+    o.proxy_seen && !o.trust_proxy
+      ? el("p", "notice", icon("triangle-alert"), " Visitors are arriving through a tunnel, but TRUST_PROXY is off. Add TRUST_PROXY=1 " +
+          "(see HOSTING.md) so login limits work per visitor and cookies are marked secure.")
+      : el("p", "muted", o.trust_proxy
+        ? "TRUST_PROXY is on: visitor addresses and https come from your tunnel or proxy."
+        : "TRUST_PROXY is off, which is right when the site is only used on this machine or your home network. Turn it on when you run MiniSocial behind a tunnel (see HOSTING.md)."));
+  const about = await api("/api/about");
+  const rulesBox = el("textarea", "rules-input");
+  Object.assign(rulesBox, { rows: 9, value: about.rules, maxLength: 4000 });
+  const rulesMsg = el("p", "msg");
+  const rules = el("div", "card", el("h3", null, "Site rules"),
+    el("p", "muted", "New members see these when they first log in, along with what admins can see and how data is " +
+      "stored (those parts are written for you and stay accurate). Formatting works: **bold**, lists starting with -. " +
+      "Changes don't show the popup again to people who already agreed."),
+    rulesBox,
+    el("div", "row",
+      btn("Save rules", "", async () => {
+        try {
+          const r = await api("/api/admin/settings", { method: "PATCH", json: { rules: rulesBox.value } });
+          rulesBox.value = r.rules;
+          setMsg(rulesMsg, "Saved.", true);
+        } catch (err) { setMsg(rulesMsg, err.message, false); }
+      }),
+      btn("Preview", "secondary", () => openWelcome(false)),
+      btn("Use the default", "link", async () => {
+        if (!confirm("Replace your rules with the default ones?")) return;
+        const r = await api("/api/admin/settings", { method: "PATCH", json: { rules: "" } });
+        rulesBox.value = r.rules;
+        setMsg(rulesMsg, "Back to the default rules.", true);
+      })),
+    rulesMsg);
+  body.replaceChildren(el("div", "card", stats), signup, rules, backups, proxy);
+}
+
+// ======================================================================
 // Theme: auto (follow the device) | light | dark, saved in this browser
 // ======================================================================
-const THEME_ICON = { auto: "🌓", light: "☀️", dark: "🌙" };
+const THEME_ICON = { auto: "sun-moon", light: "sun", dark: "moon" };
 const NEXT_THEME = { auto: "light", light: "dark", dark: "auto" };
 
 function getTheme() {
@@ -1401,7 +1894,7 @@ function setTheme(theme) {
 function showTheme(theme = getTheme()) {
   const btn = $("#theme-btn");
   if (btn) {
-    btn.textContent = THEME_ICON[theme];
+    btn.replaceChildren(icon(THEME_ICON[theme]));
     btn.title = `Theme: ${theme[0].toUpperCase() + theme.slice(1)} (click to change)`;
   }
   document.querySelectorAll("#theme-choice button").forEach((b) => {
@@ -1472,7 +1965,7 @@ function renderUserbar() {
   const themeBtn = el("button", "theme-btn");
   themeBtn.id = "theme-btn";
   themeBtn.onclick = () => setTheme(NEXT_THEME[getTheme()]);
-  bar.append(link("#/search", "🔍", "Search"), themeBtn);
+  bar.append(link("#/search", icon("search"), "Search"), themeBtn);
   showTheme();
   if (!me) return;
   const withBadge = (a, id) => {
@@ -1482,19 +1975,163 @@ function renderUserbar() {
     a.append(badge);
     return a;
   };
-  const bell = withBadge(link("#/notifications", "🔔", "Notifications"), "notif-badge");
-  const chats = withBadge(link("#/messages", "💬", "Messages"), "dm-badge");
+  const bell = withBadge(link("#/notifications", icon("bell"), "Notifications"), "notif-badge");
+  const chats = withBadge(link("#/messages", icon("message-circle"), "Messages"), "dm-badge");
   const prof = link(profileLink(me.username), avatar(me.username, me.avatar, 26), "Your profile");
   const out = el("button", "secondary small", "Log out");
-  out.onclick = async () => {
-    await api("/api/logout", { method: "POST" });
-    me = null;
-    renderUserbar();
-    location.hash = "#/";
-    showView();
-  };
-  bar.append(link("#/bookmarks", "🔖", "Bookmarks"), chats, link("#/drive", "🗂️", "Drive"), bell, link("#/settings", "⚙️", "Settings"), prof, out);
+  out.onclick = logOut;
+  const admin = me.is_admin ? [withBadge(link("#/admin", icon("shield"), "Admin"), "admin-badge")] : [];
+  bar.append(link("#/bookmarks", icon("bookmark"), "Bookmarks"), chats, link("#/drive", icon("folder"), "Drive"), bell, ...admin,
+    link("#/settings", icon("settings"), "Settings"), prof, out);
   checkNotifications();
+}
+
+async function logOut() {
+  await api("/api/logout", { method: "POST" }).catch(() => {});
+  me = null;
+  closeWelcome();
+  renderUserbar();
+  location.hash = "#/";
+  showView();
+}
+
+// After logging in or signing up: a brand-new account sees the site rules first.
+function loggedIn(user) {
+  me = user;
+  renderUserbar();
+  if (me?.show_welcome) openWelcome(true);
+}
+
+// ======================================================================
+// Site rules and privacy: shown once on an account's first login, and from Settings
+// ======================================================================
+function aboutSections(a) {
+  const li = (...parts) => el("li", null, ...parts);
+  const at = (names) => names.map((n, i) => [i ? ", " : "", userLink(n)]).flat();
+  const span = a.backup_every_hours * a.backup_keep;
+  const howLong = span >= 48 ? `about ${Math.round(span / 24)} days` : `about ${Math.round(span)} hours`;
+  return [
+    el("h3", null, "Site rules"),
+    el("div", "rich", renderRich(a.rules)),
+
+    el("h3", null, "What admins can see"),
+    el("ul", null,
+      a.admins.length ? li("This site's admins: ", ...at(a.admins), ".") : null,
+      li("Everything members can see: posts, replies and profiles."),
+      li("The list of members: usernames, when each joined, who invited them and how many posts they have."),
+      li("Reports. When something is reported, admins see a saved copy of it. If someone reports a direct " +
+         "message you sent them, admins see that one message and the names of any files in it, not the rest of the conversation."),
+      li("Admins can remove posts and replies, and suspend accounts that break the rules."),
+      li(el("strong", null, "Direct messages and Drive files are private from other members, but they aren't end-to-end encrypted. "),
+         "They're stored on the computer that runs this site, so whoever runs it could technically read them. " +
+         "Don't share anything here you wouldn't want them to see.")),
+
+    el("h3", null, "How your data is stored"),
+    el("ul", null,
+      li("Everything (your account, posts, messages and files) is stored on one computer run by this site's admin, " +
+         "not by a big company." + (a.via_tunnel ? " Visitors reach it through a tunnel service that passes the traffic along." : "")),
+      li("Your password is stored scrambled (salted and hashed), so nobody can read it, admins included. " +
+         "If you forget it, an admin can give you a one-time link to choose a new one."),
+      li("The site uses one cookie, to keep you logged in. No ads, tracking or analytics, and nothing is loaded from other websites."),
+      li("Your IP address is only used for a short time, in memory, to slow down password guessing. It isn't saved."),
+      a.backup_every_hours > 0
+        ? li(`Backups are made every ${a.backup_every_hours} hours and the newest ${a.backup_keep} are kept, ` +
+             `so something you delete can stay in a backup for ${howLong} before it's gone for good.`)
+        : li("This site doesn't make automatic backups."),
+      li("Deleting a post, reply or message removes it from the site straight away. Deleting your account (in Settings) " +
+         "removes your profile, posts, replies, likes, Drive files and every direct message you sent or received.")),
+  ];
+}
+
+// first = true: a new account must agree (or log out) before using the site.
+async function openWelcome(first) {
+  const box = $("#welcome");
+  $("#welcome-title").textContent = first ? `Welcome${me ? ", @" + me.username : ""}!` : "Site rules and privacy";
+  $("#welcome-intro").textContent = first
+    ? "Before you start, please read how this site works. It only takes a minute." : "";
+  $("#welcome-intro").hidden = !first;
+  $("#welcome-ok").textContent = first ? "I agree" : "Close";
+  $("#welcome-logout").hidden = !first || !me;
+  box.dataset.first = first ? "1" : "";
+  $("#welcome-body").replaceChildren(el("p", "muted", "Loading…"));
+  box.hidden = false;
+  $("#welcome-ok").focus();
+  try {
+    const about = await api("/api/about");
+    $("#welcome-body").replaceChildren(...aboutSections(about));
+    $(".modal", box).scrollTop = 0;
+  } catch (err) {
+    $("#welcome-body").replaceChildren(el("p", "error", err.message));
+  }
+}
+
+function closeWelcome() { $("#welcome").hidden = true; }
+
+$("#welcome-ok").onclick = async () => {
+  if ($("#welcome").dataset.first && me) {
+    try {
+      await api("/api/me/welcomed", { method: "POST" });
+      me.show_welcome = false;
+    } catch (err) { return alert(err.message); }
+  }
+  closeWelcome();
+};
+$("#welcome-logout").onclick = logOut;
+$("#welcome").addEventListener("click", (e) => {   // a click outside closes it, except the first time
+  if (e.target.id === "welcome" && !$("#welcome").dataset.first) closeWelcome();
+});
+$("#auth-rules").onclick = () => openWelcome(false);
+$("#settings-rules").onclick = () => openWelcome(false);
+
+// ======================================================================
+// Password reset links (#/reset/TOKEN), made by an admin
+// ======================================================================
+async function openReset(token) {
+  const who = $("#reset-who"), form = $("#reset-form"), err = $("#reset-error");
+  who.textContent = "Checking your link…";
+  form.hidden = true;
+  err.textContent = "";
+  try {
+    const { username } = await api(`/api/reset/${encodeURIComponent(token)}`);
+    who.replaceChildren("Set a new password for ", el("strong", null, "@" + username),
+      ". You'll be logged out everywhere else.");
+    form.hidden = false;
+    form.elements.password.focus();
+  } catch (e) {
+    who.textContent = "";
+    err.textContent = e.message;
+  }
+}
+
+$("#reset-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target.elements, err = $("#reset-error");
+  err.textContent = "";
+  if (f.password.value !== f.confirm.value) return (err.textContent = "The two passwords don't match.");
+  try {
+    const data = await api("/api/reset", { method: "POST", json: { token: view.token, password: f.password.value } });
+    e.target.reset();
+    location.hash = "#/";      // the link is used up; don't leave it in the address bar
+    loggedIn(data.user);
+  } catch (ex) { err.textContent = ex.message; }
+});
+
+// The login box: explains how signing up works on this site.
+async function loadConfig() {
+  siteConfig = await api("/api/config").catch(() => siteConfig);
+  renderAuthNote();
+}
+
+function renderAuthNote() {
+  const { signup_mode: mode, first_user: first } = siteConfig;
+  const invite = $("#auth-form").elements.invite;
+  invite.hidden = first || mode !== "invite";
+  const note = $("#auth-note");
+  note.textContent = first ? "No accounts yet: the first person to sign up becomes the admin."
+    : mode === "invite" ? "New here? You need an invite code from the admin to sign up."
+    : mode === "closed" ? "Signups are closed right now. Existing members can log in." : "";
+  note.hidden = !note.textContent;
+  $("#auth-form [data-mode=signup]").hidden = !first && mode === "closed";
 }
 
 $("#auth-form").addEventListener("submit", async (e) => {
@@ -1502,14 +2139,18 @@ $("#auth-form").addEventListener("submit", async (e) => {
   const mode = e.submitter?.dataset.mode || "login";
   const f = e.target.elements;
   $("#auth-error").textContent = "";
+  if (mode === "signup" && !f.invite.hidden && !f.invite.value.trim()) {
+    f.invite.focus();
+    return ($("#auth-error").textContent = "Enter your invite code to sign up.");
+  }
   try {
     const data = await api(`/api/${mode}`, {
       method: "POST",
-      json: { username: f.username.value, password: f.password.value },
+      json: { username: f.username.value, password: f.password.value, invite: f.invite.value.trim() },
     });
-    me = data.user;
     e.target.reset();
-    renderUserbar();
+    loggedIn(data.user);
+    if (location.hash.startsWith("#/join/")) location.hash = "#/";
     showView();
   } catch (err) {
     $("#auth-error").textContent = err.message;
@@ -1529,6 +2170,9 @@ function parseRoute() {
   if ((m = h.match(/^p\/(\d+)$/))) return { name: "post", id: Number(m[1]) };
   if ((m = h.match(/^messages\/(\w{1,20})$/))) return { name: "thread", user: m[1] };
   if (h === "messages") return { name: "inbox" };
+  if ((m = h.match(/^admin(?:\/(users|invites|site))?$/))) return { name: "admin", tab: m[1] || "reports" };
+  if ((m = h.match(/^join\/([\w-]{1,40})$/))) return { name: "join", code: m[1] };
+  if ((m = h.match(/^reset\/([\w-]{20,60})$/))) return { name: "reset", token: m[1] };
   if ((m = h.match(/^search(?:\/(.*))?$/))) {
     let q = "";
     try { q = decodeURIComponent(m[1] || ""); } catch { /* bad link: empty search */ }
@@ -1541,15 +2185,37 @@ function parseRoute() {
 
 function showView() {
   view = parseRoute();
-  const needsLogin = ["following", "bookmarks", "notifications", "settings", "drive", "inbox", "thread"]
+  const here = location.hash || "#/";
+  document.querySelectorAll("#userbar .nav-link").forEach((a) => {
+    const href = a.getAttribute("href");
+    a.classList.toggle("active", href !== "#/" && (here === href || here.startsWith(href + "/")));
+  });
+  const needsLogin = ["following", "bookmarks", "notifications", "settings", "drive", "inbox", "thread", "admin"]
     .includes(view.name);
-  $("#auth").hidden = !!me;
+  if (view.name === "join") {         // an invite link
+    if (me) { location.hash = "#/"; return; }
+    const f = $("#auth-form").elements;
+    f.invite.value = view.code;
+    f.invite.hidden = false;
+    $("#auth-note").textContent = "You've been invited! Pick a username and password, then press Sign up.";
+    $("#auth-note").hidden = false;
+    setTimeout(() => f.username.focus());
+  }
+  $("#auth").hidden = !!me || view.name === "reset";
   for (const id of ["#feed-view", "#notifications-view", "#settings-view", "#drive-view", "#inbox-view",
-    "#thread-view"]) $(id).hidden = true;
+    "#thread-view", "#admin-view", "#reset-view"]) $(id).hidden = true;
   window.scrollTo(0, 0);
-  if (needsLogin && !me) return;   // only the login form
+  if (view.name === "reset") {
+    $("#reset-view").hidden = false;
+    openReset(view.token);
+    return;
+  }
+  if ((needsLogin || view.name === "join") && !me) return;   // only the login form
 
-  if (view.name === "inbox") {
+  if (view.name === "admin") {
+    $("#admin-view").hidden = false;
+    loadAdmin(view.tab);
+  } else if (view.name === "inbox") {
     $("#inbox-view").hidden = false;
     $("#new-dm-error").textContent = "";
     loadInbox();
@@ -1602,8 +2268,7 @@ window.addEventListener("hashchange", showView);
 
 // ---------- Start ----------
 (async () => {
-  const data = await api("/api/me").catch(() => ({ user: null }));
-  me = data.user;
-  renderUserbar();
+  const [data] = await Promise.all([api("/api/me").catch(() => ({ user: null })), loadConfig()]);
+  loggedIn(data.user);
   showView();
 })();

@@ -5,13 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MiniSocial</title>
   <link rel="stylesheet" href="/static/style.css">
-  <script>
-    // Apply the saved theme before the page draws, so it never flashes the wrong colours.
-    try {
-      const t = localStorage.getItem("theme");
-      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
-    } catch (e) {}
-  </script>
+  <script src="/static/boot.js"></script>
 </head>
 <body>
   <header>
@@ -25,18 +19,34 @@
       <form id="auth-form">
         <input name="username" placeholder="Username" autocomplete="username" required>
         <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+        <input name="invite" placeholder="Invite code (only needed to sign up)" autocomplete="off" hidden>
+        <p class="muted" id="auth-note" hidden></p>
         <div class="row">
           <button type="submit" data-mode="login">Log in</button>
           <button type="submit" data-mode="signup" class="secondary">Sign up</button>
         </div>
         <p class="error" id="auth-error"></p>
+        <p class="muted small-print">Forgot your password? Ask the site admin for a reset link.
+          <button type="button" class="link" id="auth-rules">Site rules and privacy</button></p>
       </form>
+    </section>
+
+    <!-- A one-time link from an admin: choose a new password -->
+    <section id="reset-view" class="card" hidden>
+      <h2>Choose a new password</h2>
+      <p class="muted" id="reset-who">Checking your link…</p>
+      <form id="reset-form" hidden>
+        <input type="password" name="password" placeholder="New password (6+ characters)" autocomplete="new-password" required>
+        <input type="password" name="confirm" placeholder="Repeat new password" autocomplete="new-password" required>
+        <div class="row"><button type="submit">Save and log in</button></div>
+      </form>
+      <p class="error" id="reset-error"></p>
     </section>
 
     <!-- ===== Feeds: everyone, following, profile, hashtag, single post ===== -->
     <div id="feed-view" hidden>
       <section id="profile" class="card" hidden>
-        <a href="#/" class="muted">← Back to feed</a>
+        <a href="#/" class="muted back"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-left"></use></svg> Back to feed</a>
         <div class="profile-top">
           <span id="profile-avatar"></span>
           <div class="grow">
@@ -52,16 +62,22 @@
           <span><strong id="stat-followers">0</strong> followers</span>
           <span><strong id="stat-following">0</strong> following</span>
         </div>
+        <p id="profile-notice" class="notice" hidden></p>
+        <div id="profile-actions" class="profile-actions" hidden>
+          <button id="mute-btn" class="link" type="button"></button>
+          <button id="block-btn" class="link danger" type="button"></button>
+          <button id="report-user-btn" class="link danger" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#flag"></use></svg> Report</button>
+        </div>
       </section>
 
       <section id="tag-head" class="card" hidden>
-        <a href="#/" class="muted">← Back to feed</a>
+        <a href="#/" class="muted back"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-left"></use></svg> Back to feed</a>
         <h2 id="tag-name"></h2>
         <span class="muted">Posts with this hashtag, newest first</span>
       </section>
 
       <section id="search-head" class="card" hidden>
-        <a href="#/" class="muted">← Back to feed</a>
+        <a href="#/" class="muted back"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-left"></use></svg> Back to feed</a>
         <form id="search-form" class="search-form">
           <input id="search-input" type="search" name="q" maxlength="100"
                  placeholder="Search posts, @people and #tags" autocomplete="off">
@@ -71,12 +87,12 @@
       </section>
 
       <section id="bookmarks-head" class="card" hidden>
-        <a href="#/" class="muted">← Back to feed</a>
+        <a href="#/" class="muted back"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-left"></use></svg> Back to feed</a>
         <h2>Bookmarks</h2>
         <span class="muted">Posts you saved, newest first. Only you can see this list.</span>
       </section>
 
-      <div id="post-back" hidden><a href="#/" class="muted">← Back to feed</a></div>
+      <div id="post-back" hidden><a href="#/" class="muted back"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-left"></use></svg> Back to feed</a></div>
 
       <section id="composer" class="card" hidden></section>
 
@@ -87,7 +103,7 @@
 
       <div class="row feed-head" id="feed-head">
         <span class="muted">Newest first</span>
-        <button id="refresh" class="link">↻ Refresh</button>
+        <button id="refresh" class="link"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#rotate-cw"></use></svg> Refresh</button>
       </div>
       <button id="new-banner" class="wide" hidden></button>
       <section id="feed"></section>
@@ -116,19 +132,45 @@
     <!-- ===== Messages: one conversation ===== -->
     <section id="thread-view" class="card thread" hidden>
       <div class="thread-head">
-        <a href="#/messages" class="icon-btn" title="All messages">←</a>
+        <a href="#/messages" class="icon-btn" title="All messages"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow-left"></use></svg></a>
         <a id="thread-who" class="thread-who"></a>
+        <span id="thread-muted" class="muted" hidden title="Muted: new messages don't count as unread"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#volume-x"></use></svg> Muted</span>
       </div>
       <div id="thread-scroll" class="thread-scroll">
         <button id="thread-more" class="link wide-link" hidden>Load older messages</button>
         <div id="thread-list"></div>
         <p id="thread-empty" class="muted center" hidden>No messages yet. Say hi!</p>
       </div>
+      <p id="dm-notice" class="notice dm-notice" hidden></p>
+      <div id="dm-pending" class="dm-pending"></div>
       <form id="dm-form" class="dm-form">
+        <div class="toolbar">
+          <button type="button" data-fmt="bold" title="Bold (Ctrl+B)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#bold"></use></svg></button>
+          <button type="button" data-fmt="italic" title="Italic (Ctrl+I)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#italic"></use></svg></button>
+          <button type="button" data-fmt="strike" title="Strikethrough"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#strikethrough"></use></svg></button>
+          <button type="button" data-fmt="code" title="Code"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#code"></use></svg></button>
+          <button type="button" data-fmt="link" title="Link"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#link"></use></svg></button>
+          <button type="button" data-fmt="quote" title="Quote"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#quote"></use></svg></button>
+          <button type="button" data-fmt="list" title="Bulleted list"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#list"></use></svg></button>
+        </div>
+        <button type="button" class="icon-btn dm-attach" id="dm-attach"
+                title="Attach from your Drive. Only you and this person can open it."><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#paperclip"></use></svg></button>
         <textarea name="body" rows="1" placeholder="Write a message…" title="Enter to send, Shift+Enter for a new line"></textarea>
         <button type="submit">Send</button>
       </form>
       <p class="error" id="dm-error"></p>
+    </section>
+
+    <!-- ===== Admin ===== -->
+    <section id="admin-view" hidden>
+      <h2 class="page-title">Admin</h2>
+      <nav class="tabs" id="admin-tabs">
+        <a href="#/admin" data-tab="reports">Reports <span class="tab-count" id="admin-report-count"></span></a>
+        <a href="#/admin/users" data-tab="users">Users</a>
+        <a href="#/admin/invites" data-tab="invites">Invites</a>
+        <a href="#/admin/site" data-tab="site">Site</a>
+      </nav>
+      <div id="admin-body"></div>
     </section>
 
     <!-- ===== Settings ===== -->
@@ -166,6 +208,19 @@
       </div>
 
       <div class="card">
+        <h3>Blocked and muted accounts</h3>
+        <p class="muted">Blocked people can't see your posts, follow you, reply, like or message you, and you won't see theirs.
+          Muted people don't know they're muted: their posts leave your feeds and their notifications and messages go quiet.</p>
+        <div id="relations"></div>
+      </div>
+
+      <div class="card">
+        <h3>Site rules and privacy</h3>
+        <p class="muted">The rules you agreed to, what admins can see, and how your data is stored.</p>
+        <div class="row"><button type="button" class="secondary" id="settings-rules">Read them again</button></div>
+      </div>
+
+      <div class="card">
         <h3>Change password</h3>
         <form id="password-form">
           <input type="password" name="current" placeholder="Current password" autocomplete="current-password" required>
@@ -199,20 +254,33 @@
     <div class="viewer-top">
       <span id="viewer-name"></span>
       <span class="muted" id="viewer-meta"></span>
-      <a id="viewer-download" class="button" download>⬇ Download</a>
-      <button id="viewer-close" class="icon-btn" title="Close (Esc)">✕</button>
+      <a id="viewer-download" class="button" download><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg> Download</a>
+      <button id="viewer-close" class="icon-btn" title="Close (Esc)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#x"></use></svg></button>
     </div>
-    <button id="viewer-prev" class="viewer-nav prev" title="Previous (←)">‹</button>
+    <button id="viewer-prev" class="viewer-nav prev" title="Previous (←)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron-left"></use></svg></button>
     <div id="viewer-stage"></div>
-    <button id="viewer-next" class="viewer-nav next" title="Next (→)">›</button>
+    <button id="viewer-next" class="viewer-nav next" title="Next (→)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron-right"></use></svg></button>
   </div>
 
   <!-- ===== Drive picker (for attachments) ===== -->
+  <!-- Site rules: shown once when a new account first logs in, and from Settings -->
+  <div id="welcome" class="overlay modal-overlay" hidden>
+    <div class="modal welcome" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+      <h2 id="welcome-title">Welcome!</h2>
+      <p class="muted" id="welcome-intro"></p>
+      <div id="welcome-body"></div>
+      <div class="row modal-foot">
+        <button type="button" class="secondary" id="welcome-logout">Log out</button>
+        <button type="button" id="welcome-ok">I agree</button>
+      </div>
+    </div>
+  </div>
+
   <div id="picker" class="overlay modal-overlay" hidden>
     <div class="modal">
       <div class="row modal-head">
         <h3>Attach from your Drive</h3>
-        <button class="icon-btn" id="picker-close" title="Close">✕</button>
+        <button class="icon-btn" id="picker-close" title="Close"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#x"></use></svg></button>
       </div>
       <div id="picker-drive"></div>
       <div class="row modal-foot">
@@ -227,7 +295,7 @@
     <form class="modal" id="text-form">
       <div class="row modal-head">
         <h3 id="text-title">New text file</h3>
-        <button type="button" class="icon-btn" id="text-close" title="Close">✕</button>
+        <button type="button" class="icon-btn" id="text-close" title="Close"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#x"></use></svg></button>
       </div>
       <input name="name" placeholder="File name, e.g. notes.txt" required>
       <textarea name="content" rows="14" class="mono" placeholder="Write something…"></textarea>
@@ -242,10 +310,10 @@
   <template id="drive-tpl">
     <div class="drive">
       <div class="drive-toolbar">
-        <button type="button" class="secondary" data-act="folder">📁 New folder</button>
-        <button type="button" class="secondary" data-act="file">📝 New text file</button>
-        <label class="button secondary">⬆ Upload files<input type="file" multiple hidden data-upload="files"></label>
-        <label class="button secondary">⬆ Upload folder<input type="file" webkitdirectory hidden data-upload="folder"></label>
+        <button type="button" class="secondary" data-act="folder"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#folder-plus"></use></svg> New folder</button>
+        <button type="button" class="secondary" data-act="file"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#file-plus"></use></svg> New text file</button>
+        <label class="button secondary"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#upload"></use></svg> Upload files<input type="file" multiple hidden data-upload="files"></label>
+        <label class="button secondary"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#upload"></use></svg> Upload folder<input type="file" webkitdirectory hidden data-upload="folder"></label>
       </div>
       <div class="usage"><div class="usage-bar"><span></span></div><span class="muted usage-text"></span></div>
       <nav class="crumbs"></nav>
@@ -257,18 +325,18 @@
   <template id="composer-tpl">
     <form class="composer">
       <div class="toolbar">
-        <button type="button" data-fmt="bold" title="Bold (Ctrl+B)"><b>B</b></button>
-        <button type="button" data-fmt="italic" title="Italic (Ctrl+I)"><i>I</i></button>
-        <button type="button" data-fmt="strike" title="Strikethrough"><s>S</s></button>
-        <button type="button" data-fmt="code" title="Code">&lt;/&gt;</button>
-        <button type="button" data-fmt="link" title="Link">🔗</button>
-        <button type="button" data-fmt="quote" title="Quote">❝</button>
-        <button type="button" data-fmt="list" title="Bulleted list">•≡</button>
+        <button type="button" data-fmt="bold" title="Bold (Ctrl+B)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#bold"></use></svg></button>
+        <button type="button" data-fmt="italic" title="Italic (Ctrl+I)"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#italic"></use></svg></button>
+        <button type="button" data-fmt="strike" title="Strikethrough"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#strikethrough"></use></svg></button>
+        <button type="button" data-fmt="code" title="Code"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#code"></use></svg></button>
+        <button type="button" data-fmt="link" title="Link"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#link"></use></svg></button>
+        <button type="button" data-fmt="quote" title="Quote"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#quote"></use></svg></button>
+        <button type="button" data-fmt="list" title="Bulleted list"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#list"></use></svg></button>
       </div>
       <textarea name="body" rows="3"></textarea>
       <div class="pending"></div>
       <div class="row">
-        <button type="button" class="link attach">📎 Attach</button>
+        <button type="button" class="link attach"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#paperclip"></use></svg> Attach</button>
         <span class="muted counter"></span>
         <button type="button" class="secondary cancel" hidden>Cancel</button>
         <button type="submit">Post</button>
@@ -290,11 +358,12 @@
         <div class="edit-slot"></div>
         <div class="attach-slot"></div>
         <div class="actions">
-          <button class="link like">♡ <span class="like-count">0</span></button>
-          <button class="link toggle-replies">💬 <span class="reply-count">0</span></button>
-          <button class="link bookmark" title="Bookmark">☆ Save</button>
+          <button class="link like" title="Like"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#heart"></use></svg> <span class="like-count">0</span></button>
+          <button class="link toggle-replies" title="Replies"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#message-circle"></use></svg> <span class="reply-count">0</span></button>
+          <button class="link bookmark" title="Bookmark"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#bookmark"></use></svg> <span>Save</span></button>
           <button class="link edit" hidden>Edit</button>
           <button class="link danger delete" hidden>Delete</button>
+          <button class="link danger report" hidden title="Report this post to an admin"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#flag"></use></svg> Report</button>
         </div>
         <div class="replies" hidden>
           <ul class="reply-list"></ul>
